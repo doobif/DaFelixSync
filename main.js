@@ -6,10 +6,10 @@ const https = require('https');
 const { execFile } = require('child_process');
 
 // ==========================================
-https://raw.githubusercontent.com/doobif/DaFelixSync/refs/heads/main/feed.json
+// הגדרות קבועות - קישור לעדכונים והודעות מ-GitHub
 // ==========================================
 const PLUGIN_VERSION = "1.4.0";
-const REMOTE_FEED_URL = "https://raw.githubusercontent.com/YOUR_USERNAME/DaFelixSync/main/feed.json";
+const REMOTE_FEED_URL = "https://raw.githubusercontent.com/doobif/DaFelixSync/refs/heads/main/feed.json";
 
 const SCAN_INTERVAL_MS = 4000;
 const SYNC_BIN_COLOR_INDEX = 9;
@@ -762,15 +762,4 @@ syncBtn.addEventListener('click', (e) => {
 });
 
 // הפעלה ראשונית
-const updatedVer = localStorage.getItem(JUST_UPDATED_KEY);
-if (updatedVer) {
-    localStorage.removeItem(JUST_UPDATED_KEY);
-    log(`Updated successfully to v${updatedVer}!`);
-}
-
-applyCompactState(localStorage.getItem(COMPACT_MODE_KEY) === "1");
-updateModeButtonsUI(getDefaultMode());
-setInterval(runSync, SCAN_INTERVAL_MS);
-setTimeout(runSync, 1000);
-setTimeout(checkRemoteFeed, 2000);
-setInterval(checkRemoteFeed, 30 * 60 * 1000);
+const updatedVer = localStorage.getItem(
