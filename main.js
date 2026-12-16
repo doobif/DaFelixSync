@@ -6,7 +6,7 @@ const https = require('https');
 const { execFile } = require('child_process');
 
 // ==========================================
-// הגדרות קבועות - הדבק כאן את הקישור מ-GitHub
+https://raw.githubusercontent.com/doobif/DaFelixSync/refs/heads/main/feed.json
 // ==========================================
 const PLUGIN_VERSION = "1.4.0";
 const REMOTE_FEED_URL = "https://raw.githubusercontent.com/YOUR_USERNAME/DaFelixSync/main/feed.json";
