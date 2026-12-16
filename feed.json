@@ -1,0 +1,18 @@
+{
+  "latestVersion": "1.4.0",
+  "files": [
+    "index.html",
+    "main.js",
+    "jsx/host.jsx",
+    "CSXS/manifest.xml"
+  ],
+  "notice": {
+    "enabled": true,
+    "id": "welcome-v14",
+    "title": "DaFelix Sync מחובר לענן",
+    "text": "מכאן תוכל לשלוח הודעות, טיפים ותמונות לכל העורכים בצוות.",
+    "imageUrl": "",
+    "linkText": "",
+    "linkUrl": ""
+  }
+}
