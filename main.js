@@ -6,9 +6,9 @@ const https = require('https');
 const { execFile } = require('child_process');
 
 // ==========================================
-// הגדרות קבועות - קישור לעדכונים והודעות מ-GitHub
+// Constants & GitHub Feed URL
 // ==========================================
-const PLUGIN_VERSION = "1.4.0";
+const PLUGIN_VERSION = "1.4.1";
 const REMOTE_FEED_URL = "https://raw.githubusercontent.com/doobif/DaFelixSync/refs/heads/main/feed.json";
 
 const SCAN_INTERVAL_MS = 4000;
@@ -43,6 +43,11 @@ const ALLOWED_EXTENSIONS = new Set([
     '.prtextstyle'
 ]);
 
+const XMP_CHECK_EXTENSIONS = new Set([
+    '.mp4', '.mov', '.mxf', '.avi', '.mkv', '.mts', '.ts',
+    '.wav', '.mp3', '.aac', '.m4a', '.aif', '.aiff'
+]);
+
 let isPaused = false;
 let isSyncing = false;
 let currentProjectPath = "";
@@ -52,6 +57,7 @@ let failedExternalPaths = new Set();
 let pendingSizes = new Map();
 let knownFileSizes = loadKnownSizes();
 let latestRemoteFeed = null;
+let loggedJsxError = false;
 
 const dotEl = document.getElementById('dot');
 const rootPathEl = document.getElementById('rootPath');
@@ -73,21 +79,35 @@ const toggleBtn = document.getElementById('toggleBtn');
 const syncBtn = document.getElementById('syncBtn');
 const logEl = document.getElementById('log');
 
-versionTagEl.textContent = `v${PLUGIN_VERSION}`;
-
 function log(msg) {
     const time = new Date().toLocaleTimeString('he-IL', { hour12: false });
-    logEl.innerHTML = `[${time}] ${msg}<br>` + logEl.innerHTML;
+    if (logEl) {
+        logEl.innerHTML = `[${time}] ${msg}<br>` + logEl.innerHTML;
+    }
+}
+
+window.onerror = function (msg, src, line) {
+    log(`JS Error (line ${line}): ${msg}`);
+};
+
+if (versionTagEl) {
+    versionTagEl.textContent = `v${PLUGIN_VERSION}`;
+} else {
+    log("Warning: index.html is still an older version.");
 }
 
 function evalJSX(script) {
     return new Promise((resolve) => {
+        if (!window.__adobe_cep__ || !window.__adobe_cep__.evalScript) {
+            resolve("NO_CEP");
+            return;
+        }
         window.__adobe_cep__.evalScript(script, (result) => resolve(result));
     });
 }
 
 // ==========================================
-// הורדות ועדכון אוטומטי מהאינטרנט (GitHub)
+// Remote Feed & One-Click Self-Update
 // ==========================================
 function isNewerVersion(remoteVer, localVer) {
     if (!remoteVer) return false;
@@ -105,7 +125,7 @@ function isNewerVersion(remoteVer, localVer) {
 
 function fetchBufferUrl(url, redirectsLeft = 4) {
     return new Promise((resolve) => {
-        if (!url || url.includes("YOUR_USERNAME")) return resolve(null);
+        if (!url || url.includes("YOUR_USERNAME")) return resolve({ buf: null, status: 0 });
         const sep = url.includes('?') ? '&' : '?';
         const bustedUrl = `${url}${sep}t=${Date.now()}`;
         const client = bustedUrl.startsWith('https') ? https : http;
@@ -114,43 +134,47 @@ function fetchBufferUrl(url, redirectsLeft = 4) {
             if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirectsLeft > 0) {
                 return resolve(fetchBufferUrl(res.headers.location, redirectsLeft - 1));
             }
-            if (res.statusCode !== 200) return resolve(null);
+            if (res.statusCode !== 200) return resolve({ buf: null, status: res.statusCode });
 
             const chunks = [];
             res.on('data', chunk => chunks.push(chunk));
-            res.on('end', () => resolve(Buffer.concat(chunks)));
+            res.on('end', () => resolve({ buf: Buffer.concat(chunks), status: 200 }));
         });
-        req.on('error', () => resolve(null));
-        req.on('timeout', () => { req.destroy(); resolve(null); });
+        req.on('error', () => resolve({ buf: null, status: -1 }));
+        req.on('timeout', () => { req.destroy(); resolve({ buf: null, status: -2 }); });
     });
 }
 
 async function checkRemoteFeed() {
     if (!REMOTE_FEED_URL || REMOTE_FEED_URL.includes("YOUR_USERNAME")) return;
 
-    const buf = await fetchBufferUrl(REMOTE_FEED_URL);
-    if (!buf) return;
+    const { buf, status } = await fetchBufferUrl(REMOTE_FEED_URL);
+    if (!buf) {
+        if (status > 0) log(`Feed HTTP ${status} (check feed.json URL)`);
+        return;
+    }
 
     let data;
     try {
         data = JSON.parse(buf.toString('utf8'));
     } catch (e) {
+        log("Feed error: feed.json has invalid JSON syntax.");
         return;
     }
     if (!data || typeof data !== 'object') return;
     latestRemoteFeed = data;
 
-    // 1. בדיקת גרסה חדשה לעדכון בלחיצה
-    if (isNewerVersion(data.latestVersion, PLUGIN_VERSION)) {
-        updateLabelEl.textContent = `Update available: v${data.latestVersion}`;
-        updateBarEl.classList.add('visible');
-    } else {
-        updateBarEl.classList.remove('visible');
+    if (updateBarEl && updateLabelEl) {
+        if (isNewerVersion(data.latestVersion, PLUGIN_VERSION)) {
+            updateLabelEl.textContent = `Update available: v${data.latestVersion}`;
+            updateBarEl.classList.add('visible');
+        } else {
+            updateBarEl.classList.remove('visible');
+        }
     }
 
-    // 2. הצגת הודעות, תמונות וקישורים מהענן
     const notice = data.notice;
-    if (notice && notice.enabled) {
+    if (noticeCardEl && notice && notice.enabled) {
         const noticeId = String(notice.id || notice.title || notice.text || "");
         const dismissedId = localStorage.getItem(DISMISSED_NOTICE_KEY);
 
@@ -187,7 +211,7 @@ async function checkRemoteFeed() {
 
             noticeCardEl.classList.add('visible');
         }
-    } else {
+    } else if (noticeCardEl) {
         noticeCardEl.classList.remove('visible');
     }
 }
@@ -210,70 +234,84 @@ function runElevatedCopyWindows(sourceFilesDir, destPluginDir) {
     });
 }
 
-updateNowBtn.addEventListener('click', async () => {
-    if (!latestRemoteFeed) return;
-    updateNowBtn.disabled = true;
-    updateNowBtn.textContent = "Downloading...";
+function runElevatedCopyMac(sourceFilesDir, destPluginDir) {
+    return new Promise((resolve) => {
+        const esc = (s) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+        const shellCmd = `cp -R "${esc(sourceFilesDir)}/." "${esc(destPluginDir)}/"`;
+        const appleScript = `do shell script "${esc(shellCmd)}" with administrator privileges`;
+        execFile('osascript', ['-e', appleScript], (err) => {
+            resolve(!err);
+        });
+    });
+}
 
-    try {
-        const baseRawUrl = REMOTE_FEED_URL.substring(0, REMOTE_FEED_URL.lastIndexOf('/') + 1);
-        const fileList = Array.isArray(latestRemoteFeed.files) && latestRemoteFeed.files.length > 0
-            ? latestRemoteFeed.files
-            : ['index.html', 'main.js', 'jsx/host.jsx', 'CSXS/manifest.xml'];
-
-        const downloaded = [];
-        for (const relFile of fileList) {
-            const cleanRel = relFile.replace(/^\/+/, '');
-            const fileBuf = await fetchBufferUrl(baseRawUrl + cleanRel);
-            if (!fileBuf || fileBuf.length === 0) {
-                throw new Error(`Failed downloading ${cleanRel}`);
-            }
-            downloaded.push({ relFile: cleanRel, buf: fileBuf });
-        }
-
-        updateNowBtn.textContent = "Installing...";
-        let directSuccess = true;
+if (updateNowBtn) {
+    updateNowBtn.addEventListener('click', async () => {
+        if (!latestRemoteFeed) return;
+        updateNowBtn.disabled = true;
+        updateNowBtn.textContent = "Downloading...";
 
         try {
-            for (const item of downloaded) {
-                const targetPath = path.join(__dirname, ...item.relFile.split('/'));
-                fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-                fs.writeFileSync(targetPath, item.buf);
-            }
-        } catch (e) {
-            directSuccess = false;
-        }
+            const baseRawUrl = REMOTE_FEED_URL.substring(0, REMOTE_FEED_URL.lastIndexOf('/') + 1);
+            const fileList = Array.isArray(latestRemoteFeed.files) && latestRemoteFeed.files.length > 0
+                ? latestRemoteFeed.files
+                : ['index.html', 'main.js', 'jsx/host.jsx', 'CSXS/manifest.xml'];
 
-        // גיבוי אוטומטי אם התיקייה ב-Program Files דורשת הרשאת מנהל בווינדוס
-        if (!directSuccess && process.platform === 'win32') {
-            const tempFilesDir = path.join(os.tmpdir(), `dafelix_pkg_${Date.now()}`);
-            for (const item of downloaded) {
-                const tmpTarget = path.join(tempFilesDir, ...item.relFile.split('/'));
-                fs.mkdirSync(path.dirname(tmpTarget), { recursive: true });
-                fs.writeFileSync(tmpTarget, item.buf);
+            const downloaded = [];
+            for (const relFile of fileList) {
+                const cleanRel = relFile.replace(/^\/+/, '');
+                const { buf } = await fetchBufferUrl(baseRawUrl + cleanRel);
+                if (!buf || buf.length === 0) {
+                    throw new Error(`Failed downloading ${cleanRel}`);
+                }
+                downloaded.push({ relFile: cleanRel, buf });
             }
-            const ok = await runElevatedCopyWindows(tempFilesDir, __dirname);
-            try { fs.rmSync(tempFilesDir, { recursive: true, force: true }); } catch (e) {}
-            if (!ok) throw new Error("Admin permission cancelled.");
-        } else if (!directSuccess) {
-            throw new Error("Permission denied writing plugin files.");
-        }
 
-        localStorage.setItem(JUST_UPDATED_KEY, String(latestRemoteFeed.latestVersion || ""));
-        window.location.reload();
-    } catch (err) {
-        log(`Update failed: ${err.message}`);
-        updateNowBtn.disabled = false;
-        updateNowBtn.textContent = "Retry";
-    }
-});
+            updateNowBtn.textContent = "Installing...";
+            let directSuccess = true;
+
+            try {
+                for (const item of downloaded) {
+                    const targetPath = path.join(__dirname, ...item.relFile.split('/'));
+                    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+                    fs.writeFileSync(targetPath, item.buf);
+                }
+            } catch (e) {
+                directSuccess = false;
+            }
+
+            if (!directSuccess && (process.platform === 'win32' || process.platform === 'darwin')) {
+                const tempFilesDir = path.join(os.tmpdir(), `dafelix_pkg_${Date.now()}`);
+                for (const item of downloaded) {
+                    const tmpTarget = path.join(tempFilesDir, ...item.relFile.split('/'));
+                    fs.mkdirSync(path.dirname(tmpTarget), { recursive: true });
+                    fs.writeFileSync(tmpTarget, item.buf);
+                }
+                const ok = process.platform === 'win32'
+                    ? await runElevatedCopyWindows(tempFilesDir, __dirname)
+                    : await runElevatedCopyMac(tempFilesDir, __dirname);
+                try { fs.rmSync(tempFilesDir, { recursive: true, force: true }); } catch (e) {}
+                if (!ok) throw new Error("Admin permission cancelled.");
+            } else if (!directSuccess) {
+                throw new Error("Permission denied writing plugin files.");
+            }
+
+            localStorage.setItem(JUST_UPDATED_KEY, String(latestRemoteFeed.latestVersion || ""));
+            window.location.reload();
+        } catch (err) {
+            log(`Update failed: ${err.message}`);
+            updateNowBtn.disabled = false;
+            updateNowBtn.textContent = "Retry";
+        }
+    });
+}
 
 // ==========================================
-// ניהול מצב קומפקטי
+// Compact Mode
 // ==========================================
 function applyCompactState(isCompact) {
     document.body.classList.toggle('compact', isCompact);
-    compactBtn.textContent = isCompact ? "▾" : "▴";
+    if (compactBtn) compactBtn.textContent = isCompact ? "▾" : "▴";
     try {
         if (window.__adobe_cep__ && window.__adobe_cep__.resizeContent) {
             window.__adobe_cep__.resizeContent(280, isCompact ? 82 : 300);
@@ -281,14 +319,16 @@ function applyCompactState(isCompact) {
     } catch (e) {}
 }
 
-compactBtn.addEventListener('click', () => {
-    const nextState = !document.body.classList.contains('compact');
-    localStorage.setItem(COMPACT_MODE_KEY, nextState ? "1" : "0");
-    applyCompactState(nextState);
-});
+if (compactBtn) {
+    compactBtn.addEventListener('click', () => {
+        const nextState = !document.body.classList.contains('compact');
+        localStorage.setItem(COMPACT_MODE_KEY, nextState ? "1" : "0");
+        applyCompactState(nextState);
+    });
+}
 
 // ==========================================
-// ניהול שמירת מצבי תיקייה וגדלי קבצים
+// Folder Modes & File Size Persistence
 // ==========================================
 function loadKnownSizes() {
     try {
@@ -355,9 +395,9 @@ function saveProjectConfig(projPath, config) {
 }
 
 function updateModeButtonsUI(activeMode) {
-    modeSameBtn.classList.toggle('active', activeMode === 'same');
-    modeParentBtn.classList.toggle('active', activeMode === 'parent');
-    modeCustomBtn.classList.toggle('active', activeMode === 'custom');
+    if (modeSameBtn) modeSameBtn.classList.toggle('active', activeMode === 'same');
+    if (modeParentBtn) modeParentBtn.classList.toggle('active', activeMode === 'parent');
+    if (modeCustomBtn) modeCustomBtn.classList.toggle('active', activeMode === 'custom');
 }
 
 function resolveWatchFolder(projPath, config) {
@@ -372,7 +412,119 @@ function resolveWatchFolder(projPath, config) {
 }
 
 // ==========================================
-// עזרי קבצים ונתיבים
+// XMP Own-Export Detection & Temp Export Guard
+// ==========================================
+function decodeXmlEntities(str) {
+    return str
+        .replace(/&#x([0-9a-fA-F]+);/g, (m, hex) => {
+            try { return String.fromCodePoint(parseInt(hex, 16)); } catch (e) { return m; }
+        })
+        .replace(/&#(\d+);/g, (m, dec) => {
+            try { return String.fromCodePoint(parseInt(dec, 10)); } catch (e) { return m; }
+        })
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&apos;/g, "'");
+}
+
+function readHeadAndTailText(fullPath) {
+    const HEAD_BYTES = 512 * 1024;  // 512 KB from start
+    const TAIL_BYTES = 1024 * 1024; // 1 MB from end (where MP4/MOV moov/XMP usually lives)
+    let fd;
+    try {
+        fd = fs.openSync(fullPath, 'r');
+        const size = fs.fstatSync(fd).size;
+        if (size <= 0) return "";
+
+        if (size <= HEAD_BYTES + TAIL_BYTES) {
+            const buf = Buffer.alloc(size);
+            fs.readSync(fd, buf, 0, size, 0);
+            return buf.toString('utf8');
+        }
+
+        const headBuf = Buffer.alloc(HEAD_BYTES);
+        const tailBuf = Buffer.alloc(TAIL_BYTES);
+        fs.readSync(fd, headBuf, 0, HEAD_BYTES, 0);
+        fs.readSync(fd, tailBuf, 0, TAIL_BYTES, size - TAIL_BYTES);
+        return headBuf.toString('utf8') + "\n" + tailBuf.toString('utf8');
+    } catch (e) {
+        return "";
+    } finally {
+        if (fd !== undefined) {
+            try { fs.closeSync(fd); } catch (e) {}
+        }
+    }
+}
+
+function isExportFromCurrentProject(filePath, projPath) {
+    if (!projPath) return false;
+    const ext = path.extname(filePath).toLowerCase();
+    if (!XMP_CHECK_EXTENSIONS.has(ext)) return false;
+
+    const text = readHeadAndTailText(filePath);
+    if (!text) return false;
+
+    // Fast pre-check before any decoding
+    if (!text.includes('creatorAtom') && !text.includes('ProjectPath') && !text.includes('.prproj')) {
+        return false;
+    }
+
+    let searchZone = text;
+    const xmpStart = text.indexOf('<x:xmpmeta');
+    const xmpEnd = text.lastIndexOf('</x:xmpmeta>');
+    if (xmpStart !== -1 && xmpEnd > xmpStart) {
+        searchZone = text.substring(xmpStart, xmpEnd + 12);
+    }
+
+    const isAdobeProjectLink =
+        searchZone.includes('creatorAtom') ||
+        searchZone.includes('Adobe Premiere') ||
+        searchZone.includes('Adobe Media Encoder');
+
+    if (!isAdobeProjectLink) return false;
+
+    const projBase = path.basename(projPath);
+    const projFileLower = projBase.toLowerCase();
+    const projFileEncoded = encodeURIComponent(projBase).toLowerCase();
+    const projFileSpacesEncoded = projFileLower.replace(/ /g, '%20');
+
+    const decoded = decodeXmlEntities(searchZone).toLowerCase();
+    return (
+        decoded.includes(projFileLower) ||
+        decoded.includes(projFileEncoded) ||
+        decoded.includes(projFileSpacesEncoded)
+    );
+}
+
+function isTempExportArtifact(fullPath) {
+    const ext = path.extname(fullPath).toLowerCase();
+    if (ext !== '.aac' && ext !== '.m4a') return false;
+
+    const dir = path.dirname(fullPath);
+    const base = path.parse(fullPath).name;
+    const siblingExts = ['.m4v', '.tmp', '.mp4', '.mov'];
+    const now = Date.now();
+
+    for (const sExt of siblingExts) {
+        const siblingPath = path.join(dir, base + sExt);
+        if (fs.existsSync(siblingPath)) {
+            if (sExt === '.m4v' || sExt === '.tmp') return true;
+            if (!isFileUnlocked(siblingPath)) return true;
+            try {
+                const st = fs.statSync(siblingPath);
+                if (now - st.mtimeMs < 20000) return true;
+            } catch (e) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// ==========================================
+// File & Path Helpers
 // ==========================================
 function normalizeForCompare(p) {
     return path.resolve(p).replace(/[\\\/]+$/, '').toLowerCase();
@@ -487,7 +639,7 @@ function buildExpectedBinPath(masterBinName, relDir) {
 }
 
 // ==========================================
-// סנכרון ראשי
+// Main Sync Loop
 // ==========================================
 async function runSync() {
     if (isPaused || isSyncing) return;
@@ -495,9 +647,15 @@ async function runSync() {
 
     try {
         const projPath = await evalJSX('daFelix_getProjectPath()');
-        if (!projPath || projPath === 'undefined' || !fs.existsSync(projPath)) {
+
+        if (projPath === "EvalScript error." && !loggedJsxError) {
+            loggedJsxError = true;
+            log("JSX error: check jsx/host.jsx and restart Premiere.");
+        }
+
+        if (!projPath || projPath === 'undefined' || projPath === "EvalScript error." || !fs.existsSync(projPath)) {
             currentProjectPath = "";
-            rootPathEl.textContent = "No saved Premiere project open.";
+            if (rootPathEl) rootPathEl.textContent = "No saved Premiere project open.";
             updateModeButtonsUI(getDefaultMode());
             isSyncing = false;
             return;
@@ -514,7 +672,7 @@ async function runSync() {
             attemptedPaths.clear();
             failedExternalPaths.clear();
             pendingSizes.clear();
-            rootPathEl.textContent = currentRoot;
+            if (rootPathEl) rootPathEl.textContent = currentRoot;
             log(`Watching (${effectiveMode}): ${path.basename(currentRoot)}`);
         }
 
@@ -523,6 +681,15 @@ async function runSync() {
         let didModifyProject = false;
 
         const itemsRaw = await evalJSX('daFelix_getProjectItems()');
+        if (itemsRaw === "EvalScript error.") {
+            if (!loggedJsxError) {
+                loggedJsxError = true;
+                log("JSX error: jsx/host.jsx is outdated. Update it and restart Premiere.");
+            }
+            isSyncing = false;
+            return;
+        }
+
         const projectItems = itemsRaw
             ? itemsRaw.split('|||').filter(Boolean).map(entry => {
                 const parts = entry.split(':::');
@@ -534,7 +701,7 @@ async function runSync() {
             })
             : [];
 
-        // איסוף אוטומטי של מדיה חיצונית לתוך EXTERNAL/<GroupName>
+        // Auto-collect external media into EXTERNAL/<GroupName>
         if (AUTO_COLLECT_EXTERNAL && projectItems.length > 0) {
             const externalBaseDir = path.join(currentRoot, EXTERNAL_FOLDER_NAME);
 
@@ -586,7 +753,7 @@ async function runSync() {
                             item.binPath = `${masterBinName}/${EXTERNAL_FOLDER_NAME}/${groupName}`;
                             recordFileSize(normalizeForCompare(destPath), srcStat.size);
                             didModifyProject = true;
-                            log(`📦 External/${groupName} -> ${path.basename(destPath)}`);
+                            log(`External/${groupName} -> ${path.basename(destPath)}`);
                         } else {
                             failedExternalPaths.add(normOld);
                         }
@@ -597,7 +764,7 @@ async function runSync() {
             }
         }
 
-        // סריקת תיקיית הסנכרון בווינדוס וסידור/ייבוא תחת בין הפרויקט
+        // Scan disk folder & sync into Project Master Bin
         const diskFiles = scanDiskFiles(currentRoot, currentRoot);
         if (diskFiles.length > 0) {
             const existingByPath = new Map();
@@ -642,6 +809,11 @@ async function runSync() {
 
                 if (attemptedPaths.has(norm)) continue;
 
+                // הגנה מקבצי ביניים זמניים בזמן ייצוא (.aac / .m4a לצד וידאו מתרנדר)
+                if (isTempExportArtifact(f.fullPath)) {
+                    continue;
+                }
+
                 if (!isFileUnlocked(f.fullPath)) {
                     pendingSizes.set(norm, f.size);
                     continue;
@@ -655,6 +827,12 @@ async function runSync() {
 
                 pendingSizes.delete(norm);
                 attemptedPaths.add(norm);
+
+                // בדיקת XMP: דילוג אוטומטי על קבצים שיוצאו מתוך הפרויקט הפתוח כרגע
+                if (isExportFromCurrentProject(f.fullPath, currentProjectPath)) {
+                    log(`Skipped own export: ${path.basename(f.fullPath)}`);
+                    continue;
+                }
 
                 const baseName = path.basename(f.fullPath).toLowerCase();
                 const encFile = encodeURIComponent(f.fullPath);
@@ -674,7 +852,7 @@ async function runSync() {
                     );
                     if (res === "MOVED") {
                         didModifyProject = true;
-                        log(`↪ Moved: ${path.basename(f.fullPath)}`);
+                        log(`Moved: ${path.basename(f.fullPath)}`);
                         continue;
                     }
                 }
@@ -698,68 +876,92 @@ async function runSync() {
 }
 
 // ==========================================
-// אירועי כפתורים
+// Button Events
 // ==========================================
-modeSameBtn.addEventListener('click', () => {
-    setDefaultMode('same');
-    if (currentProjectPath) {
-        saveProjectConfig(currentProjectPath, { mode: 'same' });
-        currentRoot = "";
-        runSync();
-    } else {
-        updateModeButtonsUI('same');
-    }
-});
-
-modeParentBtn.addEventListener('click', () => {
-    setDefaultMode('parent');
-    if (currentProjectPath) {
-        saveProjectConfig(currentProjectPath, { mode: 'parent' });
-        currentRoot = "";
-        runSync();
-    } else {
-        updateModeButtonsUI('parent');
-    }
-});
-
-modeCustomBtn.addEventListener('click', () => {
-    if (!currentProjectPath) {
-        log("Open a saved Premiere project first.");
-        return;
-    }
-    const result = window.cep.fs.showOpenDialog(
-        false,
-        true,
-        "Select Watch Folder for DaFelix Sync",
-        currentRoot || ""
-    );
-    if (result && result.err === 0 && result.data && result.data.length > 0) {
-        const selected = path.normalize(result.data[0]);
-        if (fs.existsSync(selected)) {
-            saveProjectConfig(currentProjectPath, { mode: 'custom', customPath: selected });
+if (modeSameBtn) {
+    modeSameBtn.addEventListener('click', () => {
+        setDefaultMode('same');
+        if (currentProjectPath) {
+            saveProjectConfig(currentProjectPath, { mode: 'same' });
             currentRoot = "";
-            log("Custom folder saved.");
             runSync();
+        } else {
+            updateModeButtonsUI('same');
         }
-    }
-});
+    });
+}
 
-toggleBtn.addEventListener('click', () => {
-    isPaused = !isPaused;
-    toggleBtn.textContent = isPaused ? "Resume" : "Pause";
-    dotEl.classList.toggle('paused', isPaused);
-    log(isPaused ? "Sync paused." : "Sync resumed.");
-});
+if (modeParentBtn) {
+    modeParentBtn.addEventListener('click', () => {
+        setDefaultMode('parent');
+        if (currentProjectPath) {
+            saveProjectConfig(currentProjectPath, { mode: 'parent' });
+            currentRoot = "";
+            runSync();
+        } else {
+            updateModeButtonsUI('parent');
+        }
+    });
+}
 
-syncBtn.addEventListener('click', (e) => {
-    if (e.shiftKey) {
-        attemptedPaths.clear();
-        failedExternalPaths.clear();
-        pendingSizes.clear();
-        log("Force rescanning...");
-    }
-    runSync();
-});
+if (modeCustomBtn) {
+    modeCustomBtn.addEventListener('click', () => {
+        if (!currentProjectPath) {
+            log("Open a saved Premiere project first.");
+            return;
+        }
+        const result = window.cep.fs.showOpenDialog(
+            false,
+            true,
+            "Select Watch Folder for DaFelix Sync",
+            currentRoot || ""
+        );
+        if (result && result.err === 0 && result.data && result.data.length > 0) {
+            const selected = path.normalize(result.data[0]);
+            if (fs.existsSync(selected)) {
+                saveProjectConfig(currentProjectPath, { mode: 'custom', customPath: selected });
+                currentRoot = "";
+                log("Custom folder saved.");
+                runSync();
+            }
+        }
+    });
+}
 
-// הפעלה ראשונית
-const updatedVer = localStorage.getItem(
+if (toggleBtn) {
+    toggleBtn.addEventListener('click', () => {
+        isPaused = !isPaused;
+        toggleBtn.textContent = isPaused ? "Resume" : "Pause";
+        if (dotEl) dotEl.classList.toggle('paused', isPaused);
+        log(isPaused ? "Sync paused." : "Sync resumed.");
+    });
+}
+
+if (syncBtn) {
+    syncBtn.addEventListener('click', (e) => {
+        if (e.shiftKey) {
+            attemptedPaths.clear();
+            failedExternalPaths.clear();
+            pendingSizes.clear();
+            log("Force rescanning & checking feed...");
+            checkRemoteFeed();
+        }
+        runSync();
+    });
+}
+
+// ==========================================
+// Startup
+// ==========================================
+const updatedVer = localStorage.getItem(JUST_UPDATED_KEY);
+if (updatedVer) {
+    localStorage.removeItem(JUST_UPDATED_KEY);
+    log(`Updated successfully to v${updatedVer}!`);
+}
+
+applyCompactState(localStorage.getItem(COMPACT_MODE_KEY) === "1");
+updateModeButtonsUI(getDefaultMode());
+setInterval(runSync, SCAN_INTERVAL_MS);
+setTimeout(runSync, 1000);
+setTimeout(checkRemoteFeed, 2000);
+setInterval(checkRemoteFeed, 30 * 60 * 1000);
