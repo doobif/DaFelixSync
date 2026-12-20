@@ -1,6 +1,7 @@
 const fs = require('fs');
 const fsp = fs.promises;
 const os = require('os');
+const vm = require('vm');
 const path = require('path');
 const http = require('http');
 const https = require('https');
@@ -9,12 +10,15 @@ const { execFile } = require('child_process');
 // ==========================================
 // Constants & GitHub Feed URL
 // ==========================================
-const PLUGIN_VERSION = "1.4.2";
+const PLUGIN_VERSION = "1.4.3";
 const REMOTE_FEED_URL = "https://raw.githubusercontent.com/doobif/DaFelixSync/refs/heads/main/feed.json";
 
 const BASE_SCAN_INTERVAL_MS = 4000;
 const SLOW_SCAN_INTERVAL_MS = 8000;
 const BATCH_CONTINUE_DELAY_MS = 900;
+const FEED_POLL_INTERVAL_MS = 30 * 60 * 1000;        // בדיקת הודעות כל 30 דקות
+const AUTO_UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000; // בדיקת עדכון תוכנה אוטומטי פעם ביום
+
 const SYNC_BIN_COLOR_INDEX = 9;
 const EXTERNAL_FOLDER_NAME = "EXTERNAL";
 const AUTO_COLLECT_EXTERNAL = true;
@@ -31,7 +35,8 @@ const PROJECT_CONFIGS_KEY = "dafelix_project_configs_v2";
 const DEFAULT_MODE_KEY = "dafelix_default_mode_v2";
 const COMPACT_MODE_KEY = "dafelix_compact_v1";
 const KNOWN_SIZES_KEY = "dafelix_known_sizes_v1";
-const DISMISSED_NOTICE_KEY = "dafelix_dismissed_notice_v2";
+const NOTICE_STATE_KEY = "dafelix_notice_state_v1";
+const LAST_AUTO_UPDATE_KEY = "dafelix_last_auto_update_check_v1";
 const JUST_UPDATED_KEY = "dafelix_just_updated_v1";
 
 const IGNORED_FOLDERS_LOWER = new Set([
@@ -61,6 +66,7 @@ const XMP_CHECK_EXTENSIONS = new Set([
 
 let isPaused = false;
 let isSyncing = false;
+let isUpdating = false;
 let syncTimer = null;
 let currentProjectPath = "";
 let currentRoot = "";
@@ -70,6 +76,8 @@ let failedExternalPaths = new Set();
 let pendingSizes = new Map();
 let knownFileSizes = loadKnownSizes();
 let latestRemoteFeed = null;
+let currentNoticeId = "";
+let silentUpdateFailedVer = "";
 let loggedJsxError = false;
 let warnedScanLimitForRoot = "";
 let hasLoggedFirstSyncForRoot = false;
@@ -82,11 +90,12 @@ const updateBarEl = document.getElementById('updateBar');
 const updateLabelEl = document.getElementById('updateLabel');
 const updateNowBtn = document.getElementById('updateNowBtn');
 const noticeCardEl = document.getElementById('noticeCard');
+const noticeTopEl = document.getElementById('noticeTop');
 const noticeTitleEl = document.getElementById('noticeTitle');
 const noticeTextEl = document.getElementById('noticeText');
 const noticeImgEl = document.getElementById('noticeImg');
 const noticeLinkEl = document.getElementById('noticeLink');
-const noticeCloseBtn = document.getElementById('noticeCloseBtn');
+const noticeToggleBtn = document.getElementById('noticeToggleBtn');
 const modeSameBtn = document.getElementById('modeSameBtn');
 const modeParentBtn = document.getElementById('modeParentBtn');
 const modeCustomBtn = document.getElementById('modeCustomBtn');
@@ -199,7 +208,69 @@ async function ensureHostJsxLoaded() {
 }
 
 // ==========================================
-// Remote Feed & One-Click Self-Update
+// Notice Card State (Collapsible, Never Permanently Dismissed)
+// ==========================================
+function loadNoticeState() {
+    try {
+        return JSON.parse(localStorage.getItem(NOTICE_STATE_KEY) || "{}");
+    } catch (e) {
+        return {};
+    }
+}
+
+function saveNoticeState(id, collapsed) {
+    try {
+        localStorage.setItem(NOTICE_STATE_KEY, JSON.stringify({ id: String(id), collapsed: Boolean(collapsed) }));
+    } catch (e) {}
+}
+
+function setNoticeCollapsed(collapsed) {
+    if (!noticeCardEl) return;
+    noticeCardEl.classList.toggle('collapsed', collapsed);
+    if (currentNoticeId) {
+        saveNoticeState(currentNoticeId, collapsed);
+    }
+}
+
+if (noticeTopEl) {
+    noticeTopEl.addEventListener('click', () => {
+        if (!noticeCardEl) return;
+        const nextCollapsed = !noticeCardEl.classList.contains('collapsed');
+        setNoticeCollapsed(nextCollapsed);
+    });
+}
+
+function resolveNoticeImageUrl(rawValue) {
+    if (!rawValue || typeof rawValue !== 'string') return "";
+    const trimmed = rawValue.trim();
+    if (!trimmed) return "";
+
+    // המרה אוטומטית של קישור GitHub /blob/ לכתובת Raw ישירה
+    const ghBlobMatch = trimmed.match(/^https?:\/\/github\.com\/([^\/]+)\/([^\/]+)\/blob\/(.+?)(?:\?.*)?$/i);
+    if (ghBlobMatch) {
+        return `https://raw.githubusercontent.com/${ghBlobMatch[1]}/${ghBlobMatch[2]}/${ghBlobMatch[3]}`;
+    }
+
+    // קישור מלא רגיל (http/https)
+    if (/^https?:\/\//i.test(trimmed)) {
+        return trimmed;
+    }
+
+    // שם קובץ או נתיב יחסי בתוך המאגר ב-GitHub (כולל רווחים ועברית)
+    const baseRawUrl = REMOTE_FEED_URL.substring(0, REMOTE_FEED_URL.lastIndexOf('/') + 1);
+    const cleanRel = trimmed.replace(/^\/+/, '');
+    const encodedRel = cleanRel
+        .split('/')
+        .map(seg => {
+            try { return encodeURIComponent(decodeURIComponent(seg)); }
+            catch (e) { return encodeURIComponent(seg); }
+        })
+        .join('/');
+    return baseRawUrl + encodedRel;
+}
+
+// ==========================================
+// Remote Feed & Daily Silent Auto-Update
 // ==========================================
 function isNewerVersion(remoteVer, localVer) {
     if (!remoteVer) return false;
@@ -237,79 +308,31 @@ function fetchBufferUrl(url, redirectsLeft = 4) {
     });
 }
 
-async function checkRemoteFeed() {
-    if (!REMOTE_FEED_URL || REMOTE_FEED_URL.includes("YOUR_USERNAME")) return;
+function validateDownloadedFiles(downloaded) {
+    for (const item of downloaded) {
+        const lower = item.relFile.toLowerCase();
+        const text = item.buf.toString('utf8');
 
-    const { buf, status } = await fetchBufferUrl(REMOTE_FEED_URL);
-    if (!buf) {
-        if (status > 0) log(`Feed HTTP ${status} (check feed.json URL)`, 'WARN');
-        return;
-    }
-
-    let data;
-    try {
-        data = JSON.parse(buf.toString('utf8'));
-    } catch (e) {
-        log("Feed error: feed.json has invalid JSON syntax.", 'ERROR');
-        return;
-    }
-    if (!data || typeof data !== 'object') return;
-    latestRemoteFeed = data;
-
-    if (updateBarEl && updateLabelEl) {
-        if (isNewerVersion(data.latestVersion, PLUGIN_VERSION)) {
-            updateLabelEl.textContent = `Update available: v${data.latestVersion}`;
-            updateBarEl.classList.add('visible');
-        } else {
-            updateBarEl.classList.remove('visible');
+        if (lower === 'main.js') {
+            try {
+                new vm.Script(text, { filename: 'main.js' });
+            } catch (err) {
+                return `Syntax error in downloaded main.js: ${err.message}`;
+            }
+            if (!text.includes('PLUGIN_VERSION')) {
+                return "Downloaded main.js looks incomplete.";
+            }
+        } else if (lower === 'index.html') {
+            if (!text.toLowerCase().includes('</html>')) {
+                return "Downloaded index.html looks incomplete.";
+            }
+        } else if (lower.endsWith('host.jsx')) {
+            if (!text.includes('daFelix_getProjectPath')) {
+                return "Downloaded host.jsx looks incomplete.";
+            }
         }
     }
-
-    const notice = data.notice;
-    if (noticeCardEl && notice && notice.enabled) {
-        const noticeId = String(notice.id || notice.title || notice.text || "");
-        const dismissedId = localStorage.getItem(DISMISSED_NOTICE_KEY);
-
-        if (noticeId && dismissedId !== noticeId) {
-            const combinedText = `${notice.title || ""} ${notice.text || ""}`;
-            const isHebrew = /[\u0590-\u05FF]/.test(combinedText);
-            noticeCardEl.classList.toggle('rtl', isHebrew);
-
-            noticeTitleEl.textContent = notice.title || "";
-            noticeTitleEl.style.display = notice.title ? "block" : "none";
-
-            noticeTextEl.textContent = notice.text || "";
-            noticeTextEl.style.display = notice.text ? "block" : "none";
-
-            if (notice.imageUrl) {
-                noticeImgEl.src = notice.imageUrl;
-                noticeImgEl.style.display = "block";
-                noticeImgEl.onerror = () => { noticeImgEl.style.display = "none"; };
-            } else {
-                noticeImgEl.style.display = "none";
-            }
-
-            if (notice.linkUrl) {
-                noticeLinkEl.textContent = notice.linkText || "Open Link";
-                noticeLinkEl.style.display = "inline-block";
-                noticeLinkEl.onclick = (e) => {
-                    e.preventDefault();
-                    try { window.cep.util.openURLInDefaultBrowser(notice.linkUrl); } catch (err) {}
-                };
-            } else {
-                noticeLinkEl.style.display = "none";
-            }
-
-            noticeCloseBtn.onclick = () => {
-                localStorage.setItem(DISMISSED_NOTICE_KEY, noticeId);
-                noticeCardEl.classList.remove('visible');
-            };
-
-            noticeCardEl.classList.add('visible');
-        }
-    } else if (noticeCardEl) {
-        noticeCardEl.classList.remove('visible');
-    }
+    return null;
 }
 
 function runElevatedCopyWindows(sourceFilesDir, destPluginDir) {
@@ -341,42 +364,72 @@ function runElevatedCopyMac(sourceFilesDir, destPluginDir) {
     });
 }
 
-if (updateNowBtn) {
-    updateNowBtn.addEventListener('click', async () => {
-        if (!latestRemoteFeed) return;
+async function performUpdate({ silent = false } = {}) {
+    if (!latestRemoteFeed || isUpdating) return false;
+    isUpdating = true;
+    const wasPaused = isPaused;
+
+    if (!silent && updateNowBtn) {
         updateNowBtn.disabled = true;
         updateNowBtn.textContent = "Downloading...";
+    }
 
-        try {
-            const baseRawUrl = REMOTE_FEED_URL.substring(0, REMOTE_FEED_URL.lastIndexOf('/') + 1);
-            const fileList = Array.isArray(latestRemoteFeed.files) && latestRemoteFeed.files.length > 0
-                ? latestRemoteFeed.files
-                : ['index.html', 'main.js', 'jsx/host.jsx', 'CSXS/manifest.xml'];
+    try {
+        const baseRawUrl = REMOTE_FEED_URL.substring(0, REMOTE_FEED_URL.lastIndexOf('/') + 1);
+        const fileList = Array.isArray(latestRemoteFeed.files) && latestRemoteFeed.files.length > 0
+            ? latestRemoteFeed.files
+            : ['index.html', 'main.js', 'jsx/host.jsx', 'CSXS/manifest.xml'];
 
-            const downloaded = [];
-            for (const relFile of fileList) {
-                const cleanRel = relFile.replace(/^\/+/, '');
-                const { buf } = await fetchBufferUrl(baseRawUrl + cleanRel);
-                if (!buf || buf.length === 0) {
-                    throw new Error(`Failed downloading ${cleanRel}`);
-                }
-                downloaded.push({ relFile: cleanRel, buf });
+        const downloaded = [];
+        for (const relFile of fileList) {
+            const cleanRel = relFile.replace(/^\/+/, '');
+            const { buf } = await fetchBufferUrl(baseRawUrl + cleanRel);
+            if (!buf || buf.length === 0) {
+                throw new Error(`Failed downloading ${cleanRel}`);
             }
+            downloaded.push({ relFile: cleanRel, buf });
+        }
 
+        // בדיקת תקינות תחביר לפני דריסת הקבצים הקיימים
+        const validationErr = validateDownloadedFiles(downloaded);
+        if (validationErr) {
+            throw new Error(validationErr);
+        }
+
+        // המתנה לסיום סבב סנכרון פעיל כדי לא לקטוע ייבוא/Relink באמצע
+        let waitedMs = 0;
+        while (isSyncing && waitedMs < 15000) {
+            await sleep(250);
+            waitedMs += 250;
+        }
+
+        isPaused = true;
+        if (!silent && updateNowBtn) {
             updateNowBtn.textContent = "Installing...";
-            let directSuccess = true;
+        }
 
-            try {
-                for (const item of downloaded) {
-                    const targetPath = path.join(__dirname, ...item.relFile.split('/'));
-                    await fsp.mkdir(path.dirname(targetPath), { recursive: true });
-                    await fsp.writeFile(targetPath, item.buf);
-                }
-            } catch (e) {
-                directSuccess = false;
+        let directSuccess = true;
+        try {
+            for (const item of downloaded) {
+                const targetPath = path.join(__dirname, ...item.relFile.split('/'));
+                await fsp.mkdir(path.dirname(targetPath), { recursive: true });
+                await fsp.writeFile(targetPath, item.buf);
+            }
+        } catch (e) {
+            directSuccess = false;
+        }
+
+        if (!directSuccess) {
+            if (silent) {
+                // לא מקפיצים חלון מנהל בהפתעה — עוברים לפס עדכון ידני
+                silentUpdateFailedVer = String(latestRemoteFeed.latestVersion || "");
+                writeDebugLog('WARN', `Silent update blocked by folder permissions; falling back to manual update bar.`);
+                isPaused = wasPaused;
+                isUpdating = false;
+                return false;
             }
 
-            if (!directSuccess && (process.platform === 'win32' || process.platform === 'darwin')) {
+            if (process.platform === 'win32' || process.platform === 'darwin') {
                 const tempFilesDir = path.join(os.tmpdir(), `dafelix_pkg_${Date.now()}`);
                 for (const item of downloaded) {
                     const tmpTarget = path.join(tempFilesDir, ...item.relFile.split('/'));
@@ -388,18 +441,135 @@ if (updateNowBtn) {
                     : await runElevatedCopyMac(tempFilesDir, __dirname);
                 try { await fsp.rm(tempFilesDir, { recursive: true, force: true }); } catch (e) {}
                 if (!ok) throw new Error("Admin permission cancelled.");
-            } else if (!directSuccess) {
+            } else {
                 throw new Error("Permission denied writing plugin files.");
             }
-
-            localStorage.setItem(JUST_UPDATED_KEY, String(latestRemoteFeed.latestVersion || ""));
-            window.location.reload();
-        } catch (err) {
-            log(`Update failed: ${err.message}`, 'ERROR');
-            updateNowBtn.disabled = false;
-            updateNowBtn.textContent = "Retry";
         }
-    });
+
+        const modeTag = silent ? "auto" : "manual";
+        localStorage.setItem(JUST_UPDATED_KEY, JSON.stringify({
+            version: String(latestRemoteFeed.latestVersion || ""),
+            mode: modeTag
+        }));
+        writeDebugLog('INFO', `Installed update v${latestRemoteFeed.latestVersion} (${modeTag}). Reloading panel...`);
+        window.location.reload();
+        return true;
+    } catch (err) {
+        writeDebugLog('ERROR', `Update (${silent ? 'silent' : 'manual'}) aborted: ${err.message}`);
+        if (!silent) {
+            log(`Update failed: ${err.message}`, 'ERROR');
+            if (updateNowBtn) {
+                updateNowBtn.disabled = false;
+                updateNowBtn.textContent = "Retry";
+            }
+        }
+        isPaused = wasPaused;
+        isUpdating = false;
+        return false;
+    }
+}
+
+if (updateNowBtn) {
+    updateNowBtn.addEventListener('click', () => performUpdate({ silent: false }));
+}
+
+async function checkRemoteFeed(forceUpdateCheck = false) {
+    if (!REMOTE_FEED_URL || REMOTE_FEED_URL.includes("YOUR_USERNAME")) return;
+
+    const { buf, status } = await fetchBufferUrl(REMOTE_FEED_URL);
+    if (!buf) {
+        if (status > 0) log(`Feed HTTP ${status} (check feed.json URL)`, 'WARN');
+        return;
+    }
+
+    let data;
+    try {
+        data = JSON.parse(buf.toString('utf8'));
+    } catch (e) {
+        log("Feed error: feed.json has invalid JSON syntax.", 'ERROR');
+        return;
+    }
+    if (!data || typeof data !== 'object') return;
+    latestRemoteFeed = data;
+
+    // 1. הצגת כרטיס הודעות מתכווץ (ללא אפשרות מחיקה לצמיתות)
+    const notice = data.notice;
+    if (noticeCardEl && notice && notice.enabled) {
+        const noticeId = String(notice.id || notice.title || notice.text || notice.imageUrl || "");
+        if (noticeId) {
+            const combinedText = `${notice.title || ""} ${notice.text || ""}`;
+            const isHebrew = /[\u0590-\u05FF]/.test(combinedText);
+            noticeCardEl.classList.toggle('rtl', isHebrew);
+
+            const hasExplicitTitle = Boolean(notice.title && String(notice.title).trim() !== "");
+            noticeTitleEl.textContent = hasExplicitTitle ? notice.title : (isHebrew ? "הודעה" : "Notice");
+            noticeTitleEl.classList.toggle('fallback-title', !hasExplicitTitle);
+
+            noticeTextEl.textContent = notice.text || "";
+            noticeTextEl.style.display = notice.text ? "block" : "none";
+
+            const resolvedImg = resolveNoticeImageUrl(notice.imageUrl);
+            if (resolvedImg) {
+                noticeImgEl.src = resolvedImg;
+                noticeImgEl.style.display = "block";
+                noticeImgEl.onerror = () => { noticeImgEl.style.display = "none"; };
+            } else {
+                noticeImgEl.removeAttribute('src');
+                noticeImgEl.style.display = "none";
+            }
+
+            if (notice.linkUrl) {
+                noticeLinkEl.textContent = notice.linkText || "Open Link";
+                noticeLinkEl.style.display = "inline-block";
+                noticeLinkEl.onclick = (e) => {
+                    e.preventDefault();
+                    try { window.cep.util.openURLInDefaultBrowser(notice.linkUrl); } catch (err) {}
+                };
+            } else {
+                noticeLinkEl.style.display = "none";
+            }
+
+            // הודעה חדשה (id חדש) נפתחת אוטומטית; אותה הודעה שומרת על מצב הכיווץ של המשתמש
+            const savedState = loadNoticeState();
+            const isSameNotice = savedState.id === noticeId;
+            const shouldCollapse = isSameNotice ? Boolean(savedState.collapsed) : false;
+
+            currentNoticeId = noticeId;
+            noticeCardEl.classList.toggle('collapsed', shouldCollapse);
+            if (!isSameNotice) {
+                saveNoticeState(noticeId, false);
+            }
+
+            noticeCardEl.classList.add('visible');
+        }
+    } else if (noticeCardEl) {
+        currentNoticeId = "";
+        noticeCardEl.classList.remove('visible');
+    }
+
+    // 2. בדיקת עדכון תוכנה אוטומטי פעם ב-24 שעות (או מיידית עם Shift+Sync)
+    const now = Date.now();
+    const lastCheck = parseInt(localStorage.getItem(LAST_AUTO_UPDATE_KEY) || "0", 10) || 0;
+    const isDueForDailyCheck = forceUpdateCheck || (now - lastCheck >= AUTO_UPDATE_INTERVAL_MS);
+
+    if (isNewerVersion(data.latestVersion, PLUGIN_VERSION)) {
+        if (isDueForDailyCheck && silentUpdateFailedVer !== String(data.latestVersion)) {
+            localStorage.setItem(LAST_AUTO_UPDATE_KEY, String(now));
+            const autoOk = await performUpdate({ silent: true });
+            if (autoOk) return; // הפאנל מתרענן אוטומטית
+        }
+
+        // הצגת פס עדכון ידני רק אם העדכון השקט נחסם בהרשאות או ממתין
+        if (silentUpdateFailedVer === String(data.latestVersion) && updateBarEl && updateLabelEl) {
+            updateLabelEl.textContent = `Update available: v${data.latestVersion}`;
+            updateBarEl.classList.add('visible');
+        }
+    } else {
+        if (isDueForDailyCheck) {
+            localStorage.setItem(LAST_AUTO_UPDATE_KEY, String(now));
+        }
+        if (updateBarEl) updateBarEl.classList.remove('visible');
+    }
 }
 
 // ==========================================
@@ -409,7 +579,7 @@ function applyCompactState(isCompact) {
     document.body.classList.toggle('compact', isCompact);
     try {
         if (window.__adobe_cep__ && window.__adobe_cep__.resizeContent) {
-            window.__adobe_cep__.resizeContent(280, isCompact ? 82 : 300);
+            window.__adobe_cep__.resizeContent(280, isCompact ? 82 : 320);
         }
     } catch (e) {}
 }
@@ -459,11 +629,11 @@ function recordFileSize(normPath, size) {
 
 function getDefaultMode() {
     const saved = localStorage.getItem(DEFAULT_MODE_KEY);
-    return (saved === 'same' || saved === 'parent') ? saved : 'parent';
+    return (saved === 'same' || saved === 'parent' || saved === 'custom') ? saved : 'parent';
 }
 
 function setDefaultMode(mode) {
-    if (mode === 'same' || mode === 'parent') {
+    if (mode === 'same' || mode === 'parent' || mode === 'custom') {
         localStorage.setItem(DEFAULT_MODE_KEY, mode);
     }
 }
@@ -489,10 +659,13 @@ function saveProjectConfig(projPath, config) {
     localStorage.setItem(PROJECT_CONFIGS_KEY, JSON.stringify(map));
 }
 
-function updateModeButtonsUI(activeMode) {
+function updateModeButtonsUI(activeMode, customNeedsFolder = false) {
     if (modeSameBtn) modeSameBtn.classList.toggle('active', activeMode === 'same');
     if (modeParentBtn) modeParentBtn.classList.toggle('active', activeMode === 'parent');
-    if (modeCustomBtn) modeCustomBtn.classList.toggle('active', activeMode === 'custom');
+    if (modeCustomBtn) {
+        modeCustomBtn.classList.toggle('active', activeMode === 'custom');
+        modeCustomBtn.classList.toggle('needs-folder', activeMode === 'custom' && customNeedsFolder);
+    }
 }
 
 async function pathExistsAsync(p) {
@@ -506,13 +679,16 @@ async function pathExistsAsync(p) {
 
 async function resolveWatchFolderAsync(projPath, config) {
     const projDir = path.dirname(projPath);
-    if (config.mode === 'custom' && config.customPath && await pathExistsAsync(config.customPath)) {
-        return { folder: config.customPath, effectiveMode: 'custom' };
+    if (config.mode === 'custom') {
+        if (config.customPath && await pathExistsAsync(config.customPath)) {
+            return { folder: config.customPath, effectiveMode: 'custom', needsFolder: false };
+        }
+        return { folder: "", effectiveMode: 'custom', needsFolder: true };
     }
     if (config.mode === 'same') {
-        return { folder: projDir, effectiveMode: 'same' };
+        return { folder: projDir, effectiveMode: 'same', needsFolder: false };
     }
-    return { folder: path.dirname(projDir), effectiveMode: 'parent' };
+    return { folder: path.dirname(projDir), effectiveMode: 'parent', needsFolder: false };
 }
 
 // ==========================================
@@ -780,7 +956,7 @@ function scheduleNextSync(delayMs = BASE_SCAN_INTERVAL_MS) {
 }
 
 async function runSync() {
-    if (isPaused || isSyncing) {
+    if (isPaused || isSyncing || isUpdating) {
         scheduleNextSync(BASE_SCAN_INTERVAL_MS);
         return;
     }
@@ -808,8 +984,13 @@ async function runSync() {
 
         if (!projPath || projPath === 'undefined' || projPath === "EvalScript error." || !(await pathExistsAsync(projPath))) {
             currentProjectPath = "";
-            if (rootPathEl) rootPathEl.textContent = "No saved Premiere project open.";
-            updateModeButtonsUI(getDefaultMode());
+            currentRoot = "";
+            const defMode = getDefaultMode();
+            if (rootPathEl) {
+                rootPathEl.classList.remove('warning');
+                rootPathEl.textContent = "No saved Premiere project open.";
+            }
+            updateModeButtonsUI(defMode, defMode === 'custom');
             isSyncing = false;
             scheduleNextSync(BASE_SCAN_INTERVAL_MS);
             return;
@@ -817,9 +998,23 @@ async function runSync() {
 
         currentProjectPath = projPath;
         const config = getProjectConfig(projPath);
-        const { folder: targetRoot, effectiveMode } = await resolveWatchFolderAsync(projPath, config);
+        const { folder: targetRoot, effectiveMode, needsFolder } = await resolveWatchFolderAsync(projPath, config);
 
-        updateModeButtonsUI(effectiveMode);
+        updateModeButtonsUI(effectiveMode, needsFolder);
+
+        // מצב Custom פעיל ללא תיקייה נבחרת לפרויקט הנוכחי — ממתין ומהבהב
+        if (needsFolder) {
+            currentRoot = "";
+            if (rootPathEl) {
+                rootPathEl.classList.add('warning');
+                rootPathEl.textContent = "Custom mode: click Custom to select a watch folder";
+            }
+            isSyncing = false;
+            scheduleNextSync(BASE_SCAN_INTERVAL_MS);
+            return;
+        }
+
+        if (rootPathEl) rootPathEl.classList.remove('warning');
 
         if (targetRoot !== currentRoot) {
             currentRoot = targetRoot;
@@ -1139,7 +1334,7 @@ if (modeSameBtn) {
             currentRoot = "";
             runSync();
         } else {
-            updateModeButtonsUI('same');
+            updateModeButtonsUI('same', false);
         }
     });
 }
@@ -1152,31 +1347,58 @@ if (modeParentBtn) {
             currentRoot = "";
             runSync();
         } else {
-            updateModeButtonsUI('parent');
+            updateModeButtonsUI('parent', false);
         }
     });
 }
 
 if (modeCustomBtn) {
-    modeCustomBtn.addEventListener('click', () => {
+    modeCustomBtn.addEventListener('click', async () => {
+        setDefaultMode('custom');
+
         if (!currentProjectPath) {
-            log("Open a saved Premiere project first.");
+            updateModeButtonsUI('custom', true);
+            log("Custom mode set as default. Open a saved Premiere project to choose its folder.");
             return;
         }
-        const result = window.cep.fs.showOpenDialog(
-            false,
-            true,
-            "Select Watch Folder for DaFelix Sync",
-            currentRoot || ""
-        );
-        if (result && result.err === 0 && result.data && result.data.length > 0) {
-            const selected = path.normalize(result.data[0]);
-            if (fs.existsSync(selected)) {
+
+        const existingCfg = getProjectConfig(currentProjectPath);
+        const prevCustomPath = (existingCfg && existingCfg.customPath) ? existingCfg.customPath : "";
+        const hasPrevValid = Boolean(prevCustomPath && await pathExistsAsync(prevCustomPath));
+
+        // הפעלה מיידית של מצב Custom (נשאר פעיל ומהבהב גם אם המשתמש יבטל את בחירת התיקייה)
+        saveProjectConfig(currentProjectPath, { mode: 'custom', customPath: hasPrevValid ? prevCustomPath : "" });
+        updateModeButtonsUI('custom', !hasPrevValid);
+
+        const startDir = hasPrevValid ? prevCustomPath : (currentRoot || path.dirname(currentProjectPath));
+        const encStart = encodeURIComponent(startDir);
+        const res = await evalJSX(`daFelix_selectFolder("${encStart}")`);
+
+        if (res && res.startsWith("ERR:")) {
+            log(`Folder dialog error: ${decodeURIComponent(res.slice(4))}`, 'ERROR');
+            runSync();
+            return;
+        }
+
+        if (res && res !== "" && res !== "EvalScript error.") {
+            const selected = path.normalize(decodeURIComponent(res));
+            if (await pathExistsAsync(selected)) {
                 saveProjectConfig(currentProjectPath, { mode: 'custom', customPath: selected });
                 currentRoot = "";
-                log("Custom folder saved.");
+                log(`Custom folder: ${path.basename(selected)}`);
                 runSync();
+                return;
             }
+        }
+
+        // אם המשתמש לחץ Cancel
+        if (!hasPrevValid) {
+            currentRoot = "";
+            if (rootPathEl) {
+                rootPathEl.classList.add('warning');
+                rootPathEl.textContent = "Custom mode: click Custom to select a watch folder";
+            }
+            log("Custom mode active — waiting for folder selection.");
         }
     });
 }
@@ -1198,8 +1420,9 @@ if (syncBtn) {
             failedExternalPaths.clear();
             pendingSizes.clear();
             warnedScanLimitForRoot = "";
-            log("Force rescanning & checking feed...");
-            checkRemoteFeed();
+            silentUpdateFailedVer = "";
+            log("Force rescanning & checking for updates...");
+            checkRemoteFeed(true);
         }
         runSync();
     });
@@ -1212,17 +1435,24 @@ if (syncBtn) {
     await trimDebugLogIfNeeded();
     writeDebugLog('INFO', `Startup v${PLUGIN_VERSION} | platform=${process.platform} | dir=${__dirname}`);
 
-    const updatedVer = localStorage.getItem(JUST_UPDATED_KEY);
-    if (updatedVer) {
+    const rawUpdated = localStorage.getItem(JUST_UPDATED_KEY);
+    if (rawUpdated) {
         localStorage.removeItem(JUST_UPDATED_KEY);
-        log(`Updated successfully to v${updatedVer}!`);
+        try {
+            const parsed = JSON.parse(rawUpdated);
+            const prefix = parsed.mode === 'auto' ? 'Auto-updated' : 'Updated';
+            log(`${prefix} successfully to v${parsed.version}!`);
+        } catch (e) {
+            log(`Updated successfully to v${rawUpdated}!`);
+        }
     }
 
     applyCompactState(localStorage.getItem(COMPACT_MODE_KEY) === "1");
-    updateModeButtonsUI(getDefaultMode());
+    const defMode = getDefaultMode();
+    updateModeButtonsUI(defMode, defMode === 'custom');
 
     await ensureHostJsxLoaded();
     scheduleNextSync(1000);
-    setTimeout(checkRemoteFeed, 2000);
-    setInterval(checkRemoteFeed, 30 * 60 * 1000);
+    setTimeout(() => checkRemoteFeed(false), 2000);
+    setInterval(() => checkRemoteFeed(false), FEED_POLL_INTERVAL_MS);
 })();
