@@ -42,16 +42,30 @@
         .status-dot.paused { background-color: #e67e22; }
         .compact-toggle {
             background: #2b2b2b;
-            border: 1px solid #3c3c3c;
-            color: #ccc;
+            border: 1px solid #444;
+            color: #e0e0e0;
             border-radius: 4px;
-            padding: 2px 7px;
-            font-size: 11px;
+            width: 28px;
+            height: 24px;
+            padding: 0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
             cursor: pointer;
+            transition: background 0.15s ease, border-color 0.15s ease;
         }
         .compact-toggle:hover {
-            background: #3a3a3a;
+            background: #3d3d3d;
+            border-color: #a970ff;
             color: #fff;
+        }
+        .compact-toggle svg {
+            width: 14px;
+            height: 14px;
+            transition: transform 0.18s ease;
+        }
+        body.compact .compact-toggle svg {
+            transform: rotate(180deg);
         }
 
         /* פס עדכון גרסה בלחיצת כפתור */
@@ -67,6 +81,8 @@
             padding: 5px 8px;
             margin-bottom: 8px;
             font-size: 11px;
+            direction: ltr;
+            text-align: left;
         }
         .update-bar.visible { display: flex; }
         .update-now-btn {
@@ -83,7 +99,7 @@
         .update-now-btn:hover { background: #2ecc71; }
         .update-now-btn:disabled { background: #555; cursor: default; }
 
-        /* כרטיס הודעות ותמונות מהאינטרנט */
+        /* כרטיס הודעות ותמונות מהאינטרנט (LTR לאנגלית, RTL אוטומטי לעברית) */
         .notice-card {
             display: none;
             background: #2a2136;
@@ -91,8 +107,13 @@
             border-radius: 6px;
             padding: 8px;
             margin-bottom: 8px;
-            direction: auto;
+            direction: ltr;
+            text-align: left;
             position: relative;
+        }
+        .notice-card.rtl {
+            direction: rtl;
+            text-align: right;
         }
         .notice-card.visible { display: block; }
         .notice-top {
@@ -115,6 +136,7 @@
             font-size: 12px;
             padding: 0 2px;
             line-height: 1;
+            flex-shrink: 0;
         }
         .notice-close:hover { color: #fff; }
         .notice-text {
@@ -184,6 +206,9 @@
             background: #1c1c1c;
             padding: 5px 6px;
             border-radius: 4px;
+            direction: ltr;
+            text-align: left;
+            unicode-bidi: isolate;
         }
         .controls { display: flex; gap: 8px; margin-bottom: 8px; }
         button.action-btn {
@@ -209,6 +234,8 @@
             font-family: Consolas, monospace;
             font-size: 10px;
             color: #bbb;
+            direction: ltr;
+            text-align: left;
         }
 
         /* מצב קומפקטי */
@@ -236,18 +263,20 @@
     <div class="header">
         <div class="title">
             <span id="dot" class="status-dot"></span>DaFelix Sync
-            <span id="versionTag" class="version-tag">v1.4.0</span>
+            <span id="versionTag" class="version-tag">v1.4.2</span>
         </div>
-        <button id="compactBtn" class="compact-toggle" title="Toggle Compact Mode">▴</button>
+        <button id="compactBtn" class="compact-toggle" title="Toggle Compact Mode" aria-label="Toggle Compact Mode">
+            <svg viewBox="0 0 16 16" fill="currentColor">
+                <path d="M8 3.8L14 11.4H2L8 3.8Z"/>
+            </svg>
+        </button>
     </div>
 
-    <!-- פס עדכון תוכנה בלחיצה -->
     <div id="updateBar" class="update-bar">
         <span id="updateLabel">New version available!</span>
         <button id="updateNowBtn" class="update-now-btn">Update Now</button>
     </div>
 
-    <!-- כרטיס הודעות ותמונות מהאינטרנט -->
     <div id="noticeCard" class="notice-card">
         <div class="notice-top">
             <div id="noticeTitle" class="notice-title"></div>
