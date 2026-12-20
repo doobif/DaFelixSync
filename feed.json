@@ -1,5 +1,5 @@
 {
-  "latestVersion": "1.4.0",
+  "latestVersion": "1.4.1",
   "files": [
     "index.html",
     "main.js",
@@ -8,9 +8,9 @@
   ],
   "notice": {
     "enabled": true,
-    "id": "welcome-v14",
-    "title": "DaFelix Sync מחובר לענן",
-    "text": "מכאן תוכל לשלוח הודעות, טיפים ותמונות לכל העורכים בצוות.",
+    "id": "release-141",
+    "title": "עדכון v1.4.1 זמין",
+    "text": "התוסף מזהה כעת אוטומטית קבצים שיוצאו מהפרויקט הפתוח ולא מייבא אותם חזרה.",
     "imageUrl": "",
     "linkText": "",
     "linkUrl": ""
