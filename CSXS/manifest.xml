@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <ExtensionManifest Version="7.0" ExtensionBundleId="com.dafelix.sync" ExtensionBundleVersion="1.4.0" ExtensionBundleName="DaFelix Sync">
     <ExtensionList>
-        <Extension Id="com.dafelix.sync.panel" Version="1.4.0" />
+        <Extension Id="com.dafelix.sync.panel" Version="1.4.1" />
     </ExtensionList>
     <ExecutionEnvironment>
         <HostList>
