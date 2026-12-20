@@ -5,6 +5,28 @@ function daFelix_getProjectPath() {
     return "";
 }
 
+function daFelix_selectFolder(encStartPath) {
+    try {
+        var startPath = encStartPath ? decodeURIComponent(encStartPath) : "";
+        var selected = null;
+        if (startPath && startPath !== "") {
+            var initialFolder = new Folder(startPath);
+            if (initialFolder.exists && typeof initialFolder.selectDlg === "function") {
+                selected = initialFolder.selectDlg("Select Watch Folder for DaFelix Sync");
+            }
+        }
+        if (!selected && (!startPath || startPath === "" || !(new Folder(startPath)).exists)) {
+            selected = Folder.selectDialog("Select Watch Folder for DaFelix Sync");
+        }
+        if (selected) {
+            return encodeURIComponent(selected.fsName);
+        }
+        return "";
+    } catch (e) {
+        return "ERR:" + encodeURIComponent(String(e));
+    }
+}
+
 function daFelix_collectItems(bin, binPath, list) {
     for (var i = 0; i < bin.children.numItems; i++) {
         var item = bin.children[i];
