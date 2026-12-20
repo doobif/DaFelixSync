@@ -68,7 +68,7 @@
             transform: rotate(180deg);
         }
 
-        /* פס עדכון גרסה בלחיצת כפתור */
+        /* פס עדכון ידני (גיבוי למקרה של תיקייה נעולה בהרשאות) */
         .update-bar {
             display: none;
             align-items: center;
@@ -99,13 +99,13 @@
         .update-now-btn:hover { background: #2ecc71; }
         .update-now-btn:disabled { background: #555; cursor: default; }
 
-        /* כרטיס הודעות ותמונות מהאינטרנט (LTR לאנגלית, RTL אוטומטי לעברית) */
+        /* כרטיס הודעות מתכווץ (ללא סגירה לצמיתות) */
         .notice-card {
             display: none;
             background: #2a2136;
             border: 1px solid #7B3AB4;
             border-radius: 6px;
-            padding: 8px;
+            padding: 7px 8px;
             margin-bottom: 8px;
             direction: ltr;
             text-align: left;
@@ -116,29 +116,65 @@
             text-align: right;
         }
         .notice-card.visible { display: block; }
+        .notice-card.collapsed {
+            padding: 4px 8px;
+        }
         .notice-top {
             display: flex;
             justify-content: space-between;
-            align-items: flex-start;
+            align-items: center;
             gap: 6px;
+            cursor: pointer;
         }
         .notice-title {
             font-weight: bold;
             font-size: 11px;
             color: #e2c6ff;
-            margin-bottom: 3px;
+            flex: 1;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
         }
-        .notice-close {
-            background: transparent;
-            border: none;
-            color: #b794d6;
+        .notice-title.fallback-title {
+            display: none;
+        }
+        .notice-card.collapsed .notice-title.fallback-title {
+            display: block;
+        }
+        .notice-toggle {
+            background: #38284b;
+            border: 1px solid #5e3d85;
+            color: #e2c6ff;
+            border-radius: 4px;
+            width: 24px;
+            height: 20px;
+            padding: 0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
             cursor: pointer;
-            font-size: 12px;
-            padding: 0 2px;
-            line-height: 1;
             flex-shrink: 0;
+            transition: background 0.15s ease, border-color 0.15s ease;
         }
-        .notice-close:hover { color: #fff; }
+        .notice-toggle:hover {
+            background: #4d356b;
+            border-color: #a970ff;
+            color: #fff;
+        }
+        .notice-toggle svg {
+            width: 11px;
+            height: 11px;
+            transition: transform 0.18s ease;
+        }
+        .notice-card.collapsed .notice-toggle svg {
+            transform: rotate(180deg);
+        }
+        .notice-body {
+            margin-top: 4px;
+        }
+        .notice-card.collapsed .notice-body {
+            display: none;
+        }
         .notice-text {
             font-size: 11px;
             color: #ddd;
@@ -147,8 +183,10 @@
         .notice-img {
             display: none;
             width: 100%;
-            max-height: 110px;
-            object-fit: cover;
+            height: auto;
+            max-height: 220px;
+            object-fit: contain;
+            background: #1b1424;
             border-radius: 4px;
             margin-top: 6px;
         }
@@ -199,6 +237,21 @@
             border-color: #a970ff;
             color: #fff;
         }
+        @keyframes customFolderBlink {
+            0%, 100% {
+                background: #3a2354;
+                border-color: #a970ff;
+                box-shadow: 0 0 0 0 rgba(169, 112, 255, 0.45);
+            }
+            50% {
+                background: #4e3418;
+                border-color: #f39c12;
+                box-shadow: 0 0 7px 1px rgba(243, 156, 18, 0.65);
+            }
+        }
+        .mode-btn.active.needs-folder {
+            animation: customFolderBlink 1.3s ease-in-out infinite;
+        }
         .mode-btn svg { width: 28px; height: 24px; }
         #rootPath {
             font-size: 11px;
@@ -209,6 +262,9 @@
             direction: ltr;
             text-align: left;
             unicode-bidi: isolate;
+        }
+        #rootPath.warning {
+            color: #f5c36c;
         }
         .controls { display: flex; gap: 8px; margin-bottom: 8px; }
         button.action-btn {
@@ -244,11 +300,11 @@
         body.compact .title { font-size: 12px; }
         body.compact .update-bar { padding: 3px 6px; margin-bottom: 5px; font-size: 10px; }
         body.compact .notice-card { padding: 4px 6px; margin-bottom: 5px; }
-        body.compact .notice-img,
-        body.compact .notice-text,
+        body.compact .notice-body,
         body.compact .label,
         body.compact #rootPath,
         body.compact #log { display: none !important; }
+        body.compact .notice-title.fallback-title { display: block; }
         body.compact .compact-row { display: flex; align-items: center; gap: 5px; }
         body.compact .box { background: transparent; padding: 0; margin: 0; flex: 1; }
         body.compact .mode-selector { margin-bottom: 0; gap: 4px; }
@@ -263,7 +319,7 @@
     <div class="header">
         <div class="title">
             <span id="dot" class="status-dot"></span>DaFelix Sync
-            <span id="versionTag" class="version-tag">v1.4.2</span>
+            <span id="versionTag" class="version-tag">v1.4.3</span>
         </div>
         <button id="compactBtn" class="compact-toggle" title="Toggle Compact Mode" aria-label="Toggle Compact Mode">
             <svg viewBox="0 0 16 16" fill="currentColor">
@@ -278,13 +334,19 @@
     </div>
 
     <div id="noticeCard" class="notice-card">
-        <div class="notice-top">
+        <div id="noticeTop" class="notice-top" title="Click to expand/collapse notice">
             <div id="noticeTitle" class="notice-title"></div>
-            <button id="noticeCloseBtn" class="notice-close" title="Dismiss">✕</button>
+            <button id="noticeToggleBtn" class="notice-toggle" title="Expand / Collapse Notice" aria-label="Expand or Collapse Notice">
+                <svg viewBox="0 0 16 16" fill="currentColor">
+                    <path d="M8 3.8L14 11.4H2L8 3.8Z"/>
+                </svg>
+            </button>
         </div>
-        <div id="noticeText" class="notice-text"></div>
-        <img id="noticeImg" class="notice-img" alt="">
-        <a id="noticeLink" class="notice-link" href="#">Open</a>
+        <div id="noticeBody" class="notice-body">
+            <div id="noticeText" class="notice-text"></div>
+            <img id="noticeImg" class="notice-img" alt="">
+            <a id="noticeLink" class="notice-link" href="#">Open</a>
+        </div>
     </div>
 
     <div class="compact-row">
@@ -310,7 +372,7 @@
                     <span>Parent Dir</span>
                 </button>
 
-                <button id="modeCustomBtn" class="mode-btn" title="Choose any custom folder to watch">
+                <button id="modeCustomBtn" class="mode-btn" title="Watch a custom folder (click to choose folder)">
                     <svg viewBox="0 0 36 28" fill="none">
                         <path d="M2 6C2 4.9 2.9 4 4 4H12L14.5 7H32C33.1 7 34 7.9 34 9V24C34 25.1 33.1 26 32 26H4C2.9 26 2 25.1 2 24V6Z" stroke="currentColor" stroke-width="1.8" stroke-dasharray="3 2"/>
                     </svg>
@@ -322,7 +384,7 @@
 
         <div class="controls">
             <button id="toggleBtn" class="action-btn">Pause</button>
-            <button id="syncBtn" class="action-btn secondary" title="Click to Sync (Shift+Click to force full rescan)">Sync Now</button>
+            <button id="syncBtn" class="action-btn secondary" title="Click to Sync (Shift+Click to force full rescan & update check)">Sync Now</button>
         </div>
     </div>
 
