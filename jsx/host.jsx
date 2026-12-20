@@ -71,6 +71,25 @@ function daFelix_normPath(p) {
     return p.replace(/[\\\/]+/g, "/").toLowerCase();
 }
 
+function daFelix_buildItemMap(bin, map) {
+    for (var i = 0; i < bin.children.numItems; i++) {
+        var item = bin.children[i];
+        if (item.type === ProjectItemType.BIN) {
+            daFelix_buildItemMap(item, map);
+        } else {
+            try {
+                if (item.isSequence && item.isSequence()) continue;
+                var mPath = item.getMediaPath();
+                if (mPath && mPath !== "") {
+                    var key = daFelix_normPath(mPath);
+                    if (!map[key]) map[key] = [];
+                    map[key].push(item);
+                }
+            } catch (e) {}
+        }
+    }
+}
+
 function daFelix_findItemByPath(bin, normTarget) {
     for (var i = 0; i < bin.children.numItems; i++) {
         var item = bin.children[i];
@@ -87,6 +106,38 @@ function daFelix_findItemByPath(bin, normTarget) {
         }
     }
     return null;
+}
+
+function daFelix_moveItemsBatch(encodedPayload, encMasterBinName, colorIndex) {
+    if (!app.project) return "0";
+    if (!encodedPayload || encodedPayload === "") return "0";
+    var masterBinName = decodeURIComponent(encMasterBinName);
+
+    var map = {};
+    daFelix_buildItemMap(app.project.rootItem, map);
+
+    var pairs = encodedPayload.split("|||");
+    var movedCount = 0;
+
+    for (var i = 0; i < pairs.length; i++) {
+        if (!pairs[i]) continue;
+        var parts = pairs[i].split(":::");
+        if (parts.length < 2) continue;
+
+        var mediaPath = decodeURIComponent(parts[0]);
+        var relDir = decodeURIComponent(parts[1]);
+        var items = map[daFelix_normPath(mediaPath)];
+        if (!items || items.length === 0) continue;
+
+        var targetBin = daFelix_getTargetBin(masterBinName, relDir, colorIndex);
+        for (var j = 0; j < items.length; j++) {
+            try {
+                items[j].moveBin(targetBin);
+                movedCount++;
+            } catch (e) {}
+        }
+    }
+    return String(movedCount);
 }
 
 function daFelix_moveExistingItem(encMediaPath, encMasterBinName, encRelDir, colorIndex) {
@@ -128,6 +179,26 @@ function daFelix_relinkAndMove(encOldPath, encNewPath, encMasterBinName, encRelD
     } catch (e) {}
 
     return "MOVED";
+}
+
+function daFelix_importFilesBatch(encodedPathsJoined, encMasterBinName, encRelDir, colorIndex) {
+    if (!app.project) return "0";
+    if (!encodedPathsJoined || encodedPathsJoined === "") return "0";
+    var masterBinName = decodeURIComponent(encMasterBinName);
+    var relDir = decodeURIComponent(encRelDir);
+
+    var rawList = encodedPathsJoined.split("|||");
+    var filePaths = [];
+    for (var i = 0; i < rawList.length; i++) {
+        if (rawList[i]) {
+            filePaths.push(decodeURIComponent(rawList[i]));
+        }
+    }
+    if (filePaths.length === 0) return "0";
+
+    var targetBin = daFelix_getTargetBin(masterBinName, relDir, colorIndex);
+    app.project.importFiles(filePaths, true, targetBin, false);
+    return String(filePaths.length);
 }
 
 function daFelix_importFile(encFilePath, encMasterBinName, encRelDir, colorIndex) {
