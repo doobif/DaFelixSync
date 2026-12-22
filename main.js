@@ -10,14 +10,14 @@ const { execFile } = require('child_process');
 // ==========================================
 // Constants & GitHub Feed URL
 // ==========================================
-const PLUGIN_VERSION = "1.4.3";
+const PLUGIN_VERSION = "1.4.4";
 const REMOTE_FEED_URL = "https://raw.githubusercontent.com/doobif/DaFelixSync/refs/heads/main/feed.json";
 
 const BASE_SCAN_INTERVAL_MS = 4000;
 const SLOW_SCAN_INTERVAL_MS = 8000;
 const BATCH_CONTINUE_DELAY_MS = 900;
-const FEED_POLL_INTERVAL_MS = 30 * 60 * 1000;        // בדיקת הודעות כל 30 דקות
-const AUTO_UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000; // בדיקת עדכון תוכנה אוטומטי פעם ביום
+const FEED_POLL_INTERVAL_MS = 30 * 60 * 1000;        // Poll notices every 30 min
+const AUTO_UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000; // Check plugin updates once per day
 
 const SYNC_BIN_COLOR_INDEX = 9;
 const EXTERNAL_FOLDER_NAME = "EXTERNAL";
@@ -68,6 +68,7 @@ let isPaused = false;
 let isSyncing = false;
 let isUpdating = false;
 let syncTimer = null;
+let noticeTransitionTimer = null;
 let currentProjectPath = "";
 let currentRoot = "";
 let currentRootRealPath = "";
@@ -95,7 +96,6 @@ const noticeTitleEl = document.getElementById('noticeTitle');
 const noticeTextEl = document.getElementById('noticeText');
 const noticeImgEl = document.getElementById('noticeImg');
 const noticeLinkEl = document.getElementById('noticeLink');
-const noticeToggleBtn = document.getElementById('noticeToggleBtn');
 const modeSameBtn = document.getElementById('modeSameBtn');
 const modeParentBtn = document.getElementById('modeParentBtn');
 const modeCustomBtn = document.getElementById('modeCustomBtn');
@@ -208,7 +208,7 @@ async function ensureHostJsxLoaded() {
 }
 
 // ==========================================
-// Notice Card State (Collapsible, Never Permanently Dismissed)
+// Notice Card State & Timed Queue Scheduling (Option A)
 // ==========================================
 function loadNoticeState() {
     try {
@@ -245,18 +245,15 @@ function resolveNoticeImageUrl(rawValue) {
     const trimmed = rawValue.trim();
     if (!trimmed) return "";
 
-    // המרה אוטומטית של קישור GitHub /blob/ לכתובת Raw ישירה
     const ghBlobMatch = trimmed.match(/^https?:\/\/github\.com\/([^\/]+)\/([^\/]+)\/blob\/(.+?)(?:\?.*)?$/i);
     if (ghBlobMatch) {
         return `https://raw.githubusercontent.com/${ghBlobMatch[1]}/${ghBlobMatch[2]}/${ghBlobMatch[3]}`;
     }
 
-    // קישור מלא רגיל (http/https)
     if (/^https?:\/\//i.test(trimmed)) {
         return trimmed;
     }
 
-    // שם קובץ או נתיב יחסי בתוך המאגר ב-GitHub (כולל רווחים ועברית)
     const baseRawUrl = REMOTE_FEED_URL.substring(0, REMOTE_FEED_URL.lastIndexOf('/') + 1);
     const cleanRel = trimmed.replace(/^\/+/, '');
     const encodedRel = cleanRel
@@ -267,6 +264,162 @@ function resolveNoticeImageUrl(rawValue) {
         })
         .join('/');
     return baseRawUrl + encodedRel;
+}
+
+function parseIsoTimeMs(val, fallback) {
+    if (!val || typeof val !== 'string' || !val.trim()) return fallback;
+    const ms = Date.parse(val.trim());
+    return Number.isFinite(ms) ? ms : NaN;
+}
+
+function selectActiveNoticeAndNextTransition(data, now) {
+    if (!data || typeof data !== 'object') {
+        return { active: null, nextTransitionMs: null };
+    }
+
+    const noticesArr = Array.isArray(data.notices) ? data.notices : [];
+    const seenIds = new Set();
+    const activeCandidates = [];
+    let nextTransitionMs = null;
+
+    const trackNext = (ts) => {
+        if (ts > now && ts < Infinity) {
+            if (nextTransitionMs === null || ts < nextTransitionMs) {
+                nextTransitionMs = ts;
+            }
+        }
+    };
+
+    for (let i = 0; i < noticesArr.length; i++) {
+        const n = noticesArr[i];
+        if (!n || typeof n !== 'object') continue;
+        const nId = String(n.id || n.title || n.text || n.imageUrl || "");
+        if (nId) seenIds.add(nId);
+        if (!n.enabled) continue;
+
+        const hasContent = Boolean(
+            (n.title && String(n.title).trim()) ||
+            (n.text && String(n.text).trim()) ||
+            (n.imageUrl && String(n.imageUrl).trim()) ||
+            (n.linkUrl && String(n.linkUrl).trim())
+        );
+        if (!hasContent) continue;
+
+        const publishMs = parseIsoTimeMs(n.publishAt, 0);
+        const expiresMs = parseIsoTimeMs(n.expiresAt, Infinity);
+        if (Number.isNaN(publishMs) || Number.isNaN(expiresMs)) {
+            writeDebugLog('WARN', `Skipping notice "${nId}" with invalid schedule timestamp.`);
+            continue;
+        }
+
+        if (publishMs > now) {
+            trackNext(publishMs);
+            continue;
+        }
+        if (expiresMs <= now) {
+            continue;
+        }
+
+        trackNext(expiresMs);
+        activeCandidates.push({ notice: n, publishMs, index: i });
+    }
+
+    if (activeCandidates.length > 0) {
+        activeCandidates.sort((a, b) => {
+            if (b.publishMs !== a.publishMs) return b.publishMs - a.publishMs;
+            return b.index - a.index;
+        });
+        return { active: activeCandidates[0].notice, nextTransitionMs };
+    }
+
+    // Legacy single notice fallback ONLY when its ID isn't already managed in data.notices
+    const legacy = data.notice;
+    if (legacy && typeof legacy === 'object' && legacy.enabled) {
+        const legacyId = String(legacy.id || legacy.title || legacy.text || legacy.imageUrl || "");
+        if (legacyId && !seenIds.has(legacyId)) {
+            return { active: legacy, nextTransitionMs };
+        }
+    }
+
+    return { active: null, nextTransitionMs };
+}
+
+function scheduleNextNoticeTransition(nextTransitionMs) {
+    if (noticeTransitionTimer) {
+        clearTimeout(noticeTransitionTimer);
+        noticeTransitionTimer = null;
+    }
+    if (!nextTransitionMs || !Number.isFinite(nextTransitionMs)) return;
+
+    const delay = Math.max(1000, nextTransitionMs - Date.now() + 250);
+    const MAX_TIMEOUT_MS = 24 * 60 * 60 * 1000; // stay safely below 32-bit setTimeout limit (~24.8 days)
+    const boundedDelay = Math.min(delay, MAX_TIMEOUT_MS);
+
+    noticeTransitionTimer = setTimeout(() => {
+        noticeTransitionTimer = null;
+        renderActiveNoticeFromFeed();
+    }, boundedDelay);
+}
+
+function renderActiveNoticeFromFeed() {
+    if (!noticeCardEl) return;
+    const { active: notice, nextTransitionMs } = selectActiveNoticeAndNextTransition(latestRemoteFeed, Date.now());
+
+    if (notice) {
+        const noticeId = String(notice.id || notice.title || notice.text || notice.imageUrl || "");
+        if (noticeId) {
+            const combinedText = `${notice.title || ""} ${notice.text || ""}`;
+            const isHebrew = /[\u0590-\u05FF]/.test(combinedText);
+            noticeCardEl.classList.toggle('rtl', isHebrew);
+
+            const hasExplicitTitle = Boolean(notice.title && String(notice.title).trim() !== "");
+            noticeTitleEl.textContent = hasExplicitTitle ? notice.title : (isHebrew ? "הודעה" : "Notice");
+            noticeTitleEl.classList.toggle('fallback-title', !hasExplicitTitle);
+
+            noticeTextEl.textContent = notice.text || "";
+            noticeTextEl.style.display = notice.text ? "block" : "none";
+
+            const resolvedImg = resolveNoticeImageUrl(notice.imageUrl);
+            if (resolvedImg) {
+                if (noticeImgEl.getAttribute('src') !== resolvedImg) {
+                    noticeImgEl.src = resolvedImg;
+                }
+                noticeImgEl.style.display = "block";
+                noticeImgEl.onerror = () => { noticeImgEl.style.display = "none"; };
+            } else {
+                noticeImgEl.removeAttribute('src');
+                noticeImgEl.style.display = "none";
+            }
+
+            if (notice.linkUrl) {
+                noticeLinkEl.textContent = notice.linkText || "Open Link";
+                noticeLinkEl.style.display = "inline-block";
+                noticeLinkEl.onclick = (e) => {
+                    e.preventDefault();
+                    try { window.cep.util.openURLInDefaultBrowser(notice.linkUrl); } catch (err) {}
+                };
+            } else {
+                noticeLinkEl.style.display = "none";
+            }
+
+            const savedState = loadNoticeState();
+            const isSameNotice = savedState.id === noticeId;
+            const shouldCollapse = isSameNotice ? Boolean(savedState.collapsed) : false;
+
+            currentNoticeId = noticeId;
+            noticeCardEl.classList.toggle('collapsed', shouldCollapse);
+            if (!isSameNotice) {
+                saveNoticeState(noticeId, false);
+            }
+
+            noticeCardEl.classList.add('visible');
+        }
+    } else {
+        currentNoticeId = "";
+        noticeCardEl.classList.remove('visible');
+    }
+
+    scheduleNextNoticeTransition(nextTransitionMs);
 }
 
 // ==========================================
@@ -390,13 +543,11 @@ async function performUpdate({ silent = false } = {}) {
             downloaded.push({ relFile: cleanRel, buf });
         }
 
-        // בדיקת תקינות תחביר לפני דריסת הקבצים הקיימים
         const validationErr = validateDownloadedFiles(downloaded);
         if (validationErr) {
             throw new Error(validationErr);
         }
 
-        // המתנה לסיום סבב סנכרון פעיל כדי לא לקטוע ייבוא/Relink באמצע
         let waitedMs = 0;
         while (isSyncing && waitedMs < 15000) {
             await sleep(250);
@@ -421,7 +572,6 @@ async function performUpdate({ silent = false } = {}) {
 
         if (!directSuccess) {
             if (silent) {
-                // לא מקפיצים חלון מנהל בהפתעה — עוברים לפס עדכון ידני
                 silentUpdateFailedVer = String(latestRemoteFeed.latestVersion || "");
                 writeDebugLog('WARN', `Silent update blocked by folder permissions; falling back to manual update bar.`);
                 isPaused = wasPaused;
@@ -492,62 +642,10 @@ async function checkRemoteFeed(forceUpdateCheck = false) {
     if (!data || typeof data !== 'object') return;
     latestRemoteFeed = data;
 
-    // 1. הצגת כרטיס הודעות מתכווץ (ללא אפשרות מחיקה לצמיתות)
-    const notice = data.notice;
-    if (noticeCardEl && notice && notice.enabled) {
-        const noticeId = String(notice.id || notice.title || notice.text || notice.imageUrl || "");
-        if (noticeId) {
-            const combinedText = `${notice.title || ""} ${notice.text || ""}`;
-            const isHebrew = /[\u0590-\u05FF]/.test(combinedText);
-            noticeCardEl.classList.toggle('rtl', isHebrew);
+    // 1. Render active notice from scheduled queue (or legacy fallback) & arm exact flip timer
+    renderActiveNoticeFromFeed();
 
-            const hasExplicitTitle = Boolean(notice.title && String(notice.title).trim() !== "");
-            noticeTitleEl.textContent = hasExplicitTitle ? notice.title : (isHebrew ? "הודעה" : "Notice");
-            noticeTitleEl.classList.toggle('fallback-title', !hasExplicitTitle);
-
-            noticeTextEl.textContent = notice.text || "";
-            noticeTextEl.style.display = notice.text ? "block" : "none";
-
-            const resolvedImg = resolveNoticeImageUrl(notice.imageUrl);
-            if (resolvedImg) {
-                noticeImgEl.src = resolvedImg;
-                noticeImgEl.style.display = "block";
-                noticeImgEl.onerror = () => { noticeImgEl.style.display = "none"; };
-            } else {
-                noticeImgEl.removeAttribute('src');
-                noticeImgEl.style.display = "none";
-            }
-
-            if (notice.linkUrl) {
-                noticeLinkEl.textContent = notice.linkText || "Open Link";
-                noticeLinkEl.style.display = "inline-block";
-                noticeLinkEl.onclick = (e) => {
-                    e.preventDefault();
-                    try { window.cep.util.openURLInDefaultBrowser(notice.linkUrl); } catch (err) {}
-                };
-            } else {
-                noticeLinkEl.style.display = "none";
-            }
-
-            // הודעה חדשה (id חדש) נפתחת אוטומטית; אותה הודעה שומרת על מצב הכיווץ של המשתמש
-            const savedState = loadNoticeState();
-            const isSameNotice = savedState.id === noticeId;
-            const shouldCollapse = isSameNotice ? Boolean(savedState.collapsed) : false;
-
-            currentNoticeId = noticeId;
-            noticeCardEl.classList.toggle('collapsed', shouldCollapse);
-            if (!isSameNotice) {
-                saveNoticeState(noticeId, false);
-            }
-
-            noticeCardEl.classList.add('visible');
-        }
-    } else if (noticeCardEl) {
-        currentNoticeId = "";
-        noticeCardEl.classList.remove('visible');
-    }
-
-    // 2. בדיקת עדכון תוכנה אוטומטי פעם ב-24 שעות (או מיידית עם Shift+Sync)
+    // 2. Daily silent auto-update check (or immediate on Shift+Sync)
     const now = Date.now();
     const lastCheck = parseInt(localStorage.getItem(LAST_AUTO_UPDATE_KEY) || "0", 10) || 0;
     const isDueForDailyCheck = forceUpdateCheck || (now - lastCheck >= AUTO_UPDATE_INTERVAL_MS);
@@ -556,10 +654,9 @@ async function checkRemoteFeed(forceUpdateCheck = false) {
         if (isDueForDailyCheck && silentUpdateFailedVer !== String(data.latestVersion)) {
             localStorage.setItem(LAST_AUTO_UPDATE_KEY, String(now));
             const autoOk = await performUpdate({ silent: true });
-            if (autoOk) return; // הפאנל מתרענן אוטומטית
+            if (autoOk) return;
         }
 
-        // הצגת פס עדכון ידני רק אם העדכון השקט נחסם בהרשאות או ממתין
         if (silentUpdateFailedVer === String(data.latestVersion) && updateBarEl && updateLabelEl) {
             updateLabelEl.textContent = `Update available: v${data.latestVersion}`;
             updateBarEl.classList.add('visible');
@@ -1002,7 +1099,6 @@ async function runSync() {
 
         updateModeButtonsUI(effectiveMode, needsFolder);
 
-        // מצב Custom פעיל ללא תיקייה נבחרת לפרויקט הנוכחי — ממתין ומהבהב
         if (needsFolder) {
             currentRoot = "";
             if (rootPathEl) {
@@ -1034,7 +1130,6 @@ async function runSync() {
         let didModifyProject = false;
         let hasMorePendingWork = false;
 
-        // 1. Fetch existing project items from Premiere
         const tJsx0 = Date.now();
         const itemsRaw = await evalJSX('daFelix_getProjectItems()');
         jsxItemsMs = Date.now() - tJsx0;
@@ -1064,7 +1159,6 @@ async function runSync() {
             })
             : [];
 
-        // 2. Auto-collect external media into EXTERNAL/<GroupName> (async & throttled)
         if (AUTO_COLLECT_EXTERNAL && projectItems.length > 0 && !isPaused) {
             const externalBaseDir = path.join(currentRoot, EXTERNAL_FOLDER_NAME);
 
@@ -1133,7 +1227,6 @@ async function runSync() {
             }
         }
 
-        // 3. Async disk scan
         const tScan0 = Date.now();
         const { files: diskFiles, hitLimit } = await scanDiskFilesAsync(currentRoot);
         diskScanMs = Date.now() - tScan0;
@@ -1237,7 +1330,6 @@ async function runSync() {
                 newImportsByDir.get(dirKey).push(f);
             }
 
-            // 3a. Execute existing-item bin moves in small non-blocking batches
             if (existingMovesQueue.length > 0 && !isPaused) {
                 const toMoveNow = existingMovesQueue.slice(0, MAX_MOVES_PER_TICK);
                 if (existingMovesQueue.length > MAX_MOVES_PER_TICK) {
@@ -1270,7 +1362,6 @@ async function runSync() {
                 }
             }
 
-            // 3b. Execute new imports grouped by folder in small batches
             for (const [relDir, filesInDir] of newImportsByDir.entries()) {
                 if (isPaused) break;
                 const encRel = encodeURIComponent(relDir);
@@ -1366,7 +1457,6 @@ if (modeCustomBtn) {
         const prevCustomPath = (existingCfg && existingCfg.customPath) ? existingCfg.customPath : "";
         const hasPrevValid = Boolean(prevCustomPath && await pathExistsAsync(prevCustomPath));
 
-        // הפעלה מיידית של מצב Custom (נשאר פעיל ומהבהב גם אם המשתמש יבטל את בחירת התיקייה)
         saveProjectConfig(currentProjectPath, { mode: 'custom', customPath: hasPrevValid ? prevCustomPath : "" });
         updateModeButtonsUI('custom', !hasPrevValid);
 
@@ -1391,7 +1481,6 @@ if (modeCustomBtn) {
             }
         }
 
-        // אם המשתמש לחץ Cancel
         if (!hasPrevValid) {
             currentRoot = "";
             if (rootPathEl) {

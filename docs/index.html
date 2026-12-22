@@ -1,0 +1,1684 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>DaFelix Sync — Admin Console</title>
+    <style>
+        :root {
+            --bg: #161618;
+            --surface: #222226;
+            --surface-2: #2b2b30;
+            --surface-3: #1b1b1f;
+            --border: #3a3a42;
+            --text: #e6e6eb;
+            --muted: #9a9aa6;
+            --accent: #7B3AB4;
+            --accent-bright: #a970ff;
+            --green: #2ecc71;
+            --amber: #f39c12;
+            --red: #e74c3c;
+            --blue: #5dade2;
+        }
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            font-family: "Segoe UI", Arial, sans-serif;
+            background: var(--bg);
+            color: var(--text);
+            font-size: 13px;
+            line-height: 1.4;
+        }
+        a { color: var(--accent-bright); }
+        header {
+            background: var(--surface);
+            border-bottom: 1px solid var(--border);
+            padding: 12px 20px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            flex-wrap: wrap;
+        }
+        .brand {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            font-weight: 700;
+            font-size: 16px;
+            color: var(--accent-bright);
+        }
+        .brand-dot {
+            width: 10px;
+            height: 10px;
+            border-radius: 50%;
+            background: #666;
+        }
+        .brand-dot.connected { background: var(--green); }
+        .pill {
+            display: inline-block;
+            padding: 2px 8px;
+            border-radius: 999px;
+            font-size: 11px;
+            font-weight: 600;
+            background: var(--surface-2);
+            border: 1px solid var(--border);
+            color: var(--muted);
+        }
+        .pill.live { background: #183a28; border-color: var(--green); color: #b8f5cf; }
+        .pill.scheduled { background: #1c2e40; border-color: var(--blue); color: #cbe8ff; }
+        .pill.expired { background: #2d2d33; border-color: #555; color: #aaa; }
+        .pill.disabled { background: #3b2d18; border-color: var(--amber); color: #f9d89c; }
+        .pill.legacy { background: #38234a; border-color: var(--accent-bright); color: #e6d1ff; }
+        .header-actions {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+        main {
+            max-width: 1240px;
+            margin: 18px auto;
+            padding: 0 18px 40px;
+        }
+        .toast {
+            display: none;
+            position: fixed;
+            bottom: 20px;
+            right: 20px;
+            max-width: 420px;
+            padding: 12px 16px;
+            border-radius: 8px;
+            font-size: 12px;
+            background: var(--surface-2);
+            border: 1px solid var(--border);
+            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+            z-index: 999;
+        }
+        .toast.visible { display: block; }
+        .toast.ok { border-color: var(--green); color: #d5f5e3; background: #1b3626; }
+        .toast.err { border-color: var(--red); color: #ffd7d3; background: #3f1d1a; }
+        .toast.warn { border-color: var(--amber); color: #fdebd0; background: #3c2e17; }
+        .card {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 16px;
+            margin-bottom: 16px;
+        }
+        .card-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            margin-bottom: 12px;
+            flex-wrap: wrap;
+        }
+        .card-title {
+            font-size: 14px;
+            font-weight: 700;
+            color: #fff;
+            margin: 0;
+        }
+        .grid {
+            display: grid;
+            grid-template-columns: minmax(0, 1.35fr) minmax(300px, 0.9fr);
+            gap: 16px;
+            align-items: start;
+        }
+        @media (max-width: 900px) {
+            .grid { grid-template-columns: 1fr; }
+        }
+        .row {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 10px;
+        }
+        .row-3 {
+            display: grid;
+            grid-template-columns: 1.2fr 1.2fr 0.8fr;
+            gap: 10px;
+        }
+        @media (max-width: 640px) {
+            .row, .row-3 { grid-template-columns: 1fr; }
+        }
+        label {
+            display: block;
+            font-size: 11px;
+            color: var(--muted);
+            margin-bottom: 4px;
+        }
+        .field { margin-bottom: 12px; }
+        input[type="text"],
+        input[type="password"],
+        input[type="url"],
+        input[type="datetime-local"],
+        textarea {
+            width: 100%;
+            background: var(--surface-3);
+            border: 1px solid var(--border);
+            border-radius: 5px;
+            color: var(--text);
+            padding: 7px 9px;
+            font-family: inherit;
+            font-size: 12px;
+        }
+        input:focus, textarea:focus {
+            outline: none;
+            border-color: var(--accent-bright);
+        }
+        textarea { resize: vertical; min-height: 76px; }
+        .hint {
+            font-size: 11px;
+            color: var(--muted);
+            margin-top: 4px;
+        }
+        .btn {
+            background: var(--accent);
+            color: #fff;
+            border: 1px solid transparent;
+            border-radius: 5px;
+            padding: 7px 12px;
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: background 0.15s ease;
+        }
+        .btn:hover:not(:disabled) { background: #934fd1; }
+        .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+        .btn.secondary {
+            background: var(--surface-2);
+            border-color: var(--border);
+            color: var(--text);
+        }
+        .btn.secondary:hover:not(:disabled) { background: #383840; }
+        .btn.green { background: #229954; }
+        .btn.green:hover:not(:disabled) { background: #27ae60; }
+        .btn.danger { background: #8f2a20; }
+        .btn.danger:hover:not(:disabled) { background: #c0392b; }
+        .btn.sm { padding: 4px 8px; font-size: 11px; }
+        .inline-group {
+            display: flex;
+            gap: 6px;
+            align-items: center;
+        }
+        .inline-group > input { flex: 1; }
+        .checkbox-line {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            cursor: pointer;
+            font-size: 12px;
+            color: var(--text);
+            margin-bottom: 6px;
+        }
+        .checkbox-line input { margin: 0; accent-color: var(--accent-bright); }
+        .radio-tabs {
+            display: inline-flex;
+            background: var(--surface-3);
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            padding: 2px;
+            gap: 2px;
+            margin-bottom: 10px;
+        }
+        .radio-tab {
+            background: transparent;
+            border: none;
+            color: var(--muted);
+            padding: 5px 10px;
+            border-radius: 4px;
+            font-size: 11px;
+            font-weight: 600;
+            cursor: pointer;
+        }
+        .radio-tab.active {
+            background: var(--accent);
+            color: #fff;
+        }
+        .dropzone {
+            border: 1px dashed #636373;
+            border-radius: 6px;
+            background: var(--surface-3);
+            padding: 12px;
+            text-align: center;
+            color: var(--muted);
+            cursor: pointer;
+            transition: border-color 0.15s ease, background 0.15s ease;
+        }
+        .dropzone.dragover {
+            border-color: var(--accent-bright);
+            background: #281f33;
+            color: #fff;
+        }
+        .gallery {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(92px, 1fr));
+            gap: 8px;
+            margin-top: 10px;
+            max-height: 220px;
+            overflow-y: auto;
+        }
+        .thumb {
+            position: relative;
+            background: var(--surface-3);
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            padding: 4px;
+            cursor: pointer;
+            transition: border-color 0.15s ease;
+        }
+        .thumb:hover { border-color: var(--accent-bright); }
+        .thumb.selected { border-color: var(--green); box-shadow: 0 0 0 1px var(--green); }
+        .thumb img {
+            width: 100%;
+            height: 60px;
+            object-fit: cover;
+            border-radius: 3px;
+            display: block;
+            background: #121215;
+        }
+        .thumb-name {
+            font-size: 10px;
+            color: var(--muted);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            margin-top: 3px;
+        }
+        .thumb-del {
+            position: absolute;
+            top: 2px;
+            right: 2px;
+            background: rgba(0, 0, 0, 0.78);
+            border: 1px solid #555;
+            color: #ffb3ad;
+            width: 18px;
+            height: 18px;
+            border-radius: 50%;
+            font-size: 11px;
+            line-height: 1;
+            padding: 0;
+            cursor: pointer;
+        }
+        .thumb-del:hover { background: var(--red); color: #fff; }
+        .queue-list {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+        .queue-item {
+            background: var(--surface-3);
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            padding: 10px;
+        }
+        .queue-item.editing {
+            border-color: var(--accent-bright);
+        }
+        .queue-item-top {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            margin-bottom: 4px;
+        }
+        .queue-item-title {
+            font-weight: 600;
+            font-size: 12px;
+            color: #fff;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .queue-item-meta {
+            font-size: 11px;
+            color: var(--muted);
+            margin-bottom: 8px;
+            word-break: break-word;
+        }
+        .queue-actions {
+            display: flex;
+            gap: 6px;
+            flex-wrap: wrap;
+        }
+        .settings-grid {
+            display: grid;
+            grid-template-columns: 1.8fr 0.7fr 0.7fr 0.5fr;
+            gap: 10px;
+        }
+        @media (max-width: 820px) {
+            .settings-grid { grid-template-columns: 1fr; }
+        }
+        details > summary {
+            cursor: pointer;
+            font-weight: 700;
+            font-size: 13px;
+            color: #fff;
+            user-select: none;
+            list-style: none;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+        details > summary::-webkit-details-marker { display: none; }
+        details[open] > summary { margin-bottom: 12px; }
+        .summary-caret { color: var(--muted); font-size: 11px; }
+        .release-status {
+            margin-top: 8px;
+            font-size: 12px;
+            padding: 8px 10px;
+            border-radius: 5px;
+            display: none;
+        }
+        .release-status.visible { display: block; }
+        .release-status.ok { background: #183a28; border: 1px solid var(--green); color: #c7f7d8; }
+        .release-status.err { background: #3f1d1a; border: 1px solid var(--red); color: #ffd7d3; }
+        .release-status.warn { background: #3c2e17; border: 1px solid var(--amber); color: #fdebd0; }
+
+        /* Live Premiere Panel Mockup (matches DaFelix Sync v1.4.4 CSS) */
+        .preview-shell {
+            width: 280px;
+            max-width: 100%;
+            margin: 0 auto;
+            background: #1e1e1e;
+            border: 1px solid #444;
+            border-radius: 6px;
+            padding: 10px 12px;
+            font-size: 12px;
+            color: #e0e0e0;
+        }
+        .preview-shell.compact { padding: 6px 8px; }
+        .pv-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 8px;
+        }
+        .pv-title {
+            font-size: 13px;
+            font-weight: bold;
+            color: #a970ff;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+        }
+        .pv-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: #2ecc71;
+        }
+        .pv-ver { font-size: 9px; color: #888; font-weight: normal; }
+        .pv-notice {
+            background: #2a2136;
+            border: 1px solid #7B3AB4;
+            border-radius: 6px;
+            padding: 7px 8px;
+            direction: ltr;
+            text-align: left;
+            margin-bottom: 8px;
+        }
+        .pv-notice.rtl { direction: rtl; text-align: right; }
+        .pv-notice.collapsed { padding: 4px 8px; }
+        .pv-notice-top {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 6px;
+        }
+        .pv-notice-title {
+            font-weight: bold;
+            font-size: 11px;
+            color: #e2c6ff;
+            flex: 1;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .pv-toggle {
+            background: #38284b;
+            border: 1px solid #5e3d85;
+            color: #e2c6ff;
+            border-radius: 4px;
+            width: 24px;
+            height: 20px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+        }
+        .pv-toggle svg { width: 11px; height: 11px; transition: transform 0.15s; }
+        .pv-notice.collapsed .pv-toggle svg { transform: rotate(180deg); }
+        .pv-body { margin-top: 4px; }
+        .pv-notice.collapsed .pv-body,
+        .preview-shell.compact .pv-body { display: none; }
+        .pv-text { font-size: 11px; color: #ddd; line-height: 1.35; white-space: pre-wrap; }
+        .pv-img {
+            display: none;
+            width: 100%;
+            height: auto;
+            max-height: 220px;
+            object-fit: contain;
+            background: #1b1424;
+            border-radius: 4px;
+            margin-top: 6px;
+        }
+        .pv-link {
+            display: none;
+            margin-top: 6px;
+            background: #7B3AB4;
+            color: #fff;
+            text-decoration: none;
+            padding: 3px 8px;
+            border-radius: 3px;
+            font-size: 10px;
+            font-weight: bold;
+        }
+        .pv-footer-stub {
+            background: #2b2b2b;
+            border-radius: 4px;
+            padding: 6px;
+            font-size: 9px;
+            color: #777;
+            text-align: center;
+        }
+    </style>
+</head>
+<body>
+    <header>
+        <div class="brand">
+            <span id="connDot" class="brand-dot"></span>
+            DaFelix Sync Console
+            <span id="headerVerPill" class="pill">v—</span>
+        </div>
+        <div class="header-actions">
+            <span id="queueCountPill" class="pill">Not loaded</span>
+            <button id="refreshBtn" class="btn secondary sm" disabled>Refresh from GitHub</button>
+        </div>
+    </header>
+
+    <main>
+        <!-- GitHub Token & Repo Settings -->
+        <details id="settingsDetails" class="card" open>
+            <summary>
+                <span>GitHub Connection &amp; Token</span>
+                <span class="summary-caret">Show / Hide</span>
+            </summary>
+            <div class="settings-grid">
+                <div>
+                    <label for="tokenInput">Fine-Grained Personal Access Token (stored locally in your browser only)</label>
+                    <input id="tokenInput" type="password" placeholder="github_pat_..." autocomplete="off">
+                </div>
+                <div>
+                    <label for="ownerInput">Owner</label>
+                    <input id="ownerInput" type="text" value="doobif">
+                </div>
+                <div>
+                    <label for="repoInput">Repository</label>
+                    <input id="repoInput" type="text" value="DaFelixSync">
+                </div>
+                <div>
+                    <label for="branchInput">Branch</label>
+                    <input id="branchInput" type="text" value="main">
+                </div>
+            </div>
+            <div style="margin-top:10px; display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+                <button id="connectBtn" class="btn green">Connect &amp; Load</button>
+                <button id="forgetTokenBtn" class="btn secondary sm">Forget Saved Token</button>
+                <span class="hint" style="margin:0;">Token permissions needed: <strong>Contents: Read and write</strong> scoped strictly to this repo.</span>
+            </div>
+        </details>
+
+        <div class="grid">
+            <!-- Left Column: Composer & Release Section -->
+            <div>
+                <section class="card">
+                    <div class="card-header">
+                        <h2 id="editorHeading" class="card-title">New Message</h2>
+                        <div class="inline-group">
+                            <span id="editingBadge" class="pill" style="display:none;">Editing</span>
+                            <button id="resetFormBtn" class="btn secondary sm">New / Clear</button>
+                        </div>
+                    </div>
+
+                    <div class="row">
+                        <div class="field">
+                            <label class="checkbox-line" style="margin-top:18px;">
+                                <input id="enabledInput" type="checkbox" checked>
+                                Message Enabled
+                            </label>
+                        </div>
+                        <div class="field">
+                            <label for="idInput">Notice ID (new ID forces panel card to expand)</label>
+                            <div class="inline-group">
+                                <input id="idInput" type="text" placeholder="msg-...">
+                                <button id="regenIdBtn" class="btn secondary sm" type="button">Regen</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="field">
+                        <label for="titleInput">Title (optional — Hebrew auto-aligns RTL)</label>
+                        <input id="titleInput" type="text" placeholder="Announcement title">
+                    </div>
+
+                    <div class="field">
+                        <label for="textInput">Message Text</label>
+                        <textarea id="textInput" placeholder="Write message content..."></textarea>
+                    </div>
+
+                    <div class="row">
+                        <div class="field">
+                            <label for="linkTextInput">Button Text (optional)</label>
+                            <input id="linkTextInput" type="text" placeholder="Open Link">
+                        </div>
+                        <div class="field">
+                            <label for="linkUrlInput">Link URL (optional)</label>
+                            <input id="linkUrlInput" type="url" placeholder="https://...">
+                        </div>
+                    </div>
+
+                    <div class="field">
+                        <label for="imageUrlInput">Image (relative repo path like <code>images/banner.png</code> or full URL)</label>
+                        <div class="inline-group">
+                            <input id="imageUrlInput" type="text" placeholder="images/...">
+                            <button id="clearImgBtn" class="btn secondary sm" type="button">Clear</button>
+                        </div>
+
+                        <div id="dropzone" class="dropzone" style="margin-top:8px;">
+                            Drop an image here or click to upload directly to <code>images/</code>
+                            <input id="fileInput" type="file" accept="image/*" style="display:none;">
+                        </div>
+
+                        <div class="row" style="margin-top:8px; align-items:end;">
+                            <div>
+                                <label for="uploadFilenameInput">Target filename in <code>images/</code></label>
+                                <input id="uploadFilenameInput" type="text" placeholder="Choose a file first">
+                            </div>
+                            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                                <label class="checkbox-line" style="margin:0;">
+                                    <input id="resizeToggle" type="checkbox" checked>
+                                    Resize &gt;960px
+                                </label>
+                                <button id="uploadImgBtn" class="btn sm" type="button" disabled>Upload &amp; Use</button>
+                            </div>
+                        </div>
+
+                        <div class="hint" style="margin-top:10px;">Existing images in <code>images/</code> (click to select, × to delete):</div>
+                        <div id="gallery" class="gallery"></div>
+                    </div>
+
+                    <hr style="border:none; border-top:1px solid var(--border); margin:14px 0;">
+
+                    <div class="field">
+                        <label>Publication Timing (your browser's local timezone: <strong id="tzLabel"></strong>)</label>
+                        <div>
+                            <div class="radio-tabs" role="tablist">
+                                <button id="timingNowBtn" class="radio-tab active" type="button">Publish Immediately</button>
+                                <button id="timingLaterBtn" class="radio-tab" type="button">Schedule Date &amp; Time</button>
+                            </div>
+                        </div>
+                        <div class="row">
+                            <div id="publishAtWrap" style="display:none;">
+                                <label for="publishAtInput">Go Live At</label>
+                                <input id="publishAtInput" type="datetime-local">
+                            </div>
+                            <div>
+                                <label for="expiresAtInput">Auto-Expire At (optional)</label>
+                                <div class="inline-group">
+                                    <input id="expiresAtInput" type="datetime-local">
+                                    <button id="clearExpireBtn" class="btn secondary sm" type="button">Clear</button>
+                                </div>
+                            </div>
+                        </div>
+                        <label id="mirrorLegacyWrap" class="checkbox-line" style="margin-top:10px;">
+                            <input id="mirrorLegacyInput" type="checkbox" checked>
+                            Also mirror to legacy <code>notice</code> field (for any machine still on v1.4.3)
+                        </label>
+                        <div class="hint">
+                            Future scheduled messages are kept out of legacy <code>notice</code> automatically so v1.4.3 clients don't display them early.
+                            Reminder: queued messages sit publicly in the GitHub repo before going live.
+                        </div>
+                    </div>
+
+                    <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-top:14px;">
+                        <button id="saveNoticeBtn" class="btn green" disabled>Save &amp; Commit to GitHub</button>
+                        <span id="saveHint" class="hint" style="margin:0;">Connect to GitHub first.</span>
+                    </div>
+                </section>
+
+                <!-- Decoupled, Guarded Release Section -->
+                <details class="card">
+                    <summary>
+                        <span>Release Info &amp; <code>latestVersion</code> (guarded)</span>
+                        <span class="summary-caret">Show / Hide</span>
+                    </summary>
+                    <div class="hint" style="margin-bottom:10px;">
+                        Only bump <code>latestVersion</code> after updating <code>main.js</code> on GitHub.
+                        This console verifies <code>PLUGIN_VERSION</code> inside GitHub's <code>main.js</code> before committing, preventing a reload loop.
+                        Clients in user-level folders auto-update silently once every 24h (or immediately on <code>Shift + Sync Now</code>).
+                    </div>
+                    <div class="row">
+                        <div class="field">
+                            <label for="latestVersionInput">Target <code>latestVersion</code> in <code>feed.json</code></label>
+                            <input id="latestVersionInput" type="text" placeholder="1.4.4">
+                        </div>
+                        <div class="field">
+                            <label>&nbsp;</label>
+                            <button id="bumpVersionBtn" class="btn" type="button" disabled>Verify main.js &amp; Update Release</button>
+                        </div>
+                    </div>
+                    <div class="field">
+                        <label for="filesListInput">Plugin <code>files</code> list (one relative path per line)</label>
+                        <textarea id="filesListInput" style="min-height:86px; font-family:Consolas, monospace;">index.html
+main.js
+jsx/host.jsx
+CSXS/manifest.xml</textarea>
+                    </div>
+                    <div id="releaseStatus" class="release-status"></div>
+                </details>
+            </div>
+
+            <!-- Right Column: Live Preview & Notices Queue -->
+            <div>
+                <section class="card">
+                    <div class="card-header">
+                        <h2 class="card-title">Live Panel Preview</h2>
+                        <div class="radio-tabs" style="margin:0;">
+                            <button id="pvExpandedBtn" class="radio-tab active" type="button">Expanded</button>
+                            <button id="pvCollapsedBtn" class="radio-tab" type="button">Collapsed</button>
+                            <button id="pvCompactBtn" class="radio-tab" type="button">Compact</button>
+                        </div>
+                    </div>
+
+                    <div id="pvShell" class="preview-shell">
+                        <div class="pv-header">
+                            <div class="pv-title">
+                                <span class="pv-dot"></span>DaFelix Sync
+                                <span id="pvVer" class="pv-ver">v1.4.4</span>
+                            </div>
+                        </div>
+                        <div id="pvNotice" class="pv-notice">
+                            <div class="pv-notice-top">
+                                <div id="pvNoticeTitle" class="pv-notice-title">Notice</div>
+                                <div class="pv-toggle">
+                                    <svg viewBox="0 0 16 16" fill="currentColor"><path d="M8 3.8L14 11.4H2L8 3.8Z"/></svg>
+                                </div>
+                            </div>
+                            <div class="pv-body">
+                                <div id="pvNoticeText" class="pv-text"></div>
+                                <img id="pvNoticeImg" class="pv-img" alt="">
+                                <a id="pvNoticeLink" class="pv-link" href="#" onclick="return false;">Open</a>
+                            </div>
+                        </div>
+                        <div class="pv-footer-stub">Watch Folder Mode • Pause • Sync Now</div>
+                    </div>
+                    <div id="previewScheduleNote" class="hint" style="text-align:center; margin-top:8px;"></div>
+                </section>
+
+                <section class="card">
+                    <div class="card-header">
+                        <h2 class="card-title">Messages Queue</h2>
+                        <span class="hint" style="margin:0;">Newest active <code>publishAt</code> wins</span>
+                    </div>
+                    <div id="queueList" class="queue-list">
+                        <div class="hint">Connect to GitHub to view scheduled and live messages.</div>
+                    </div>
+                </section>
+            </div>
+        </div>
+    </main>
+
+    <div id="toast" class="toast"></div>
+
+    <script>
+        (function () {
+            const LS = {
+                token: 'dafelix_admin_token',
+                owner: 'dafelix_admin_owner',
+                repo: 'dafelix_admin_repo',
+                branch: 'dafelix_admin_branch'
+            };
+
+            const state = {
+                connected: false,
+                feedSha: '',
+                feedData: null,
+                images: [],
+                editingId: null,
+                timingMode: 'now',
+                pendingFile: null,
+                pendingDataUrlMap: {},
+                previewMode: 'expanded'
+            };
+
+            const el = (id) => document.getElementById(id);
+            const toastEl = el('toast');
+            let toastTimer = null;
+
+            function showToast(msg, kind = 'ok', ms = 4500) {
+                toastEl.textContent = msg;
+                toastEl.className = `toast visible ${kind}`;
+                if (toastTimer) clearTimeout(toastTimer);
+                toastTimer = setTimeout(() => toastEl.classList.remove('visible'), ms);
+            }
+
+            function escapeHtml(str) {
+                return String(str || '').replace(/[&<>"']/g, (c) => ({
+                    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+                }[c]));
+            }
+
+            function base64ToUtf8(b64) {
+                const clean = b64.replace(/\s+/g, '');
+                const bin = atob(clean);
+                const bytes = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                return new TextDecoder('utf-8').decode(bytes);
+            }
+
+            function bytesToBase64(bytes) {
+                const chunkSize = 0x8000;
+                const parts = [];
+                for (let i = 0; i < bytes.length; i += chunkSize) {
+                    parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize)));
+                }
+                return btoa(parts.join(''));
+            }
+
+            function utf8ToBase64(str) {
+                return bytesToBase64(new TextEncoder().encode(str));
+            }
+
+            function encodeRepoPath(p) {
+                return p.replace(/^\/+/, '').split('/').map(encodeURIComponent).join('/');
+            }
+
+            function getConfig() {
+                return {
+                    token: el('tokenInput').value.trim(),
+                    owner: el('ownerInput').value.trim() || 'doobif',
+                    repo: el('repoInput').value.trim() || 'DaFelixSync',
+                    branch: el('branchInput').value.trim() || 'main'
+                };
+            }
+
+            function saveConfig() {
+                const c = getConfig();
+                if (c.token) localStorage.setItem(LS.token, c.token);
+                localStorage.setItem(LS.owner, c.owner);
+                localStorage.setItem(LS.repo, c.repo);
+                localStorage.setItem(LS.branch, c.branch);
+            }
+
+            function loadConfig() {
+                el('tokenInput').value = localStorage.getItem(LS.token) || '';
+                el('ownerInput').value = localStorage.getItem(LS.owner) || 'doobif';
+                el('repoInput').value = localStorage.getItem(LS.repo) || 'DaFelixSync';
+                el('branchInput').value = localStorage.getItem(LS.branch) || 'main';
+            }
+
+            async function ghFetch(apiPath, options = {}) {
+                const c = getConfig();
+                const url = `https://api.github.com/repos/${encodeURIComponent(c.owner)}/${encodeURIComponent(c.repo)}${apiPath}`;
+                const headers = Object.assign({
+                    'Accept': 'application/vnd.github+json',
+                    'X-GitHub-Api-Version': '2022-11-28'
+                }, options.headers || {});
+                if (c.token) headers['Authorization'] = `Bearer ${c.token}`;
+                const res = await fetch(url, Object.assign({}, options, { headers }));
+                return res;
+            }
+
+            function resolveImagePreviewUrl(rawValue) {
+                const trimmed = (rawValue || '').trim();
+                if (!trimmed) return '';
+                if (state.pendingDataUrlMap[trimmed]) return state.pendingDataUrlMap[trimmed];
+
+                const blobMatch = trimmed.match(/^https?:\/\/github\.com\/([^\/]+)\/([^\/]+)\/blob\/(.+?)(?:\?.*)?$/i);
+                if (blobMatch) {
+                    return `https://raw.githubusercontent.com/${blobMatch[1]}/${blobMatch[2]}/${blobMatch[3]}`;
+                }
+                if (/^https?:\/\//i.test(trimmed)) return trimmed;
+
+                const c = getConfig();
+                return `https://raw.githubusercontent.com/${encodeURIComponent(c.owner)}/${encodeURIComponent(c.repo)}/${encodeURIComponent(c.branch)}/${encodeRepoPath(trimmed)}`;
+            }
+
+            function generateNoticeId() {
+                const d = new Date();
+                const pad = (n) => String(n).padStart(2, '0');
+                const rnd = Math.random().toString(36).slice(2, 6);
+                return `msg-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}-${rnd}`;
+            }
+
+            function toLocalInputValue(isoStr) {
+                if (!isoStr) return '';
+                const d = new Date(isoStr);
+                if (Number.isNaN(d.getTime())) return '';
+                const pad = (n) => String(n).padStart(2, '0');
+                return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+            }
+
+            function localInputToIso(val) {
+                if (!val) return '';
+                const d = new Date(val);
+                return Number.isNaN(d.getTime()) ? '' : d.toISOString();
+            }
+
+            function fmtLocal(isoStr) {
+                if (!isoStr) return '';
+                const d = new Date(isoStr);
+                return Number.isNaN(d.getTime()) ? isoStr : d.toLocaleString();
+            }
+
+            function setTimingMode(mode) {
+                state.timingMode = mode;
+                el('timingNowBtn').classList.toggle('active', mode === 'now');
+                el('timingLaterBtn').classList.toggle('active', mode === 'later');
+                el('publishAtWrap').style.display = mode === 'later' ? 'block' : 'none';
+                el('mirrorLegacyWrap').style.display = mode === 'now' ? 'flex' : 'none';
+                if (mode === 'later') {
+                    el('mirrorLegacyInput').checked = false;
+                    if (!el('publishAtInput').value) {
+                        const soon = new Date(Date.now() + 60 * 60 * 1000);
+                        soon.setSeconds(0, 0);
+                        el('publishAtInput').value = toLocalInputValue(soon.toISOString());
+                    }
+                }
+                updatePreview();
+            }
+
+            function resetForm() {
+                state.editingId = null;
+                el('editorHeading').textContent = 'New Message';
+                el('editingBadge').style.display = 'none';
+                el('enabledInput').checked = true;
+                el('idInput').value = generateNoticeId();
+                el('titleInput').value = '';
+                el('textInput').value = '';
+                el('linkTextInput').value = '';
+                el('linkUrlInput').value = '';
+                el('imageUrlInput').value = '';
+                el('expiresAtInput').value = '';
+                el('publishAtInput').value = '';
+                el('mirrorLegacyInput').checked = true;
+                setTimingMode('now');
+                updateGallerySelection();
+                updateQueueSelection();
+                updatePreview();
+            }
+
+            function setConnectedUI(isConnected) {
+                state.connected = isConnected;
+                el('connDot').classList.toggle('connected', isConnected);
+                el('refreshBtn').disabled = !isConnected;
+                el('saveNoticeBtn').disabled = !isConnected;
+                el('bumpVersionBtn').disabled = !isConnected;
+                el('uploadImgBtn').disabled = !isConnected || !state.pendingFile;
+                el('saveHint').textContent = isConnected
+                    ? 'Changes commit directly to GitHub (raw CDN refreshes in ~30–60s).'
+                    : 'Connect to GitHub first.';
+            }
+
+            async function loadFeedAndImages() {
+                const c = getConfig();
+                if (!c.token) {
+                    showToast('Paste your GitHub Fine-Grained PAT first.', 'warn');
+                    return;
+                }
+                saveConfig();
+                el('connectBtn').disabled = true;
+                el('refreshBtn').disabled = true;
+
+                try {
+                    const feedRes = await ghFetch(`/contents/feed.json?ref=${encodeURIComponent(c.branch)}&t=${Date.now()}`);
+                    if (!feedRes.ok) {
+                        const errBody = await feedRes.json().catch(() => ({}));
+                        throw new Error(`feed.json HTTP ${feedRes.status}: ${errBody.message || 'Check token/repo/branch.'}`);
+                    }
+                    const feedMeta = await feedRes.json();
+                    state.feedSha = feedMeta.sha;
+                    const parsed = JSON.parse(base64ToUtf8(feedMeta.content));
+                    if (!Array.isArray(parsed.notices)) parsed.notices = [];
+                    if (!parsed.notice || typeof parsed.notice !== 'object') {
+                        parsed.notice = { enabled: false, id: '', title: '', text: '', imageUrl: '', linkText: '', linkUrl: '' };
+                    }
+                    state.feedData = parsed;
+
+                    el('headerVerPill').textContent = `v${parsed.latestVersion || '—'}`;
+                    el('pvVer').textContent = `v${parsed.latestVersion || '1.4.4'}`;
+                    el('latestVersionInput').value = parsed.latestVersion || '';
+                    if (Array.isArray(parsed.files)) {
+                        el('filesListInput').value = parsed.files.join('\n');
+                    }
+
+                    // Load images/ directory (404 means folder doesn't exist yet)
+                    const imgRes = await ghFetch(`/contents/images?ref=${encodeURIComponent(c.branch)}&t=${Date.now()}`);
+                    if (imgRes.ok) {
+                        const entries = await imgRes.json();
+                        state.images = Array.isArray(entries)
+                            ? entries.filter((e) => e.type === 'file' && /\.(png|jpe?g|webp|gif|svg)$/i.test(e.name))
+                            : [];
+                    } else if (imgRes.status === 404) {
+                        state.images = [];
+                    } else {
+                        state.images = [];
+                    }
+
+                    setConnectedUI(true);
+                    el('settingsDetails').open = false;
+                    renderGallery();
+                    renderQueue();
+                    updatePreview();
+                    showToast('Connected and loaded feed.json.', 'ok');
+                } catch (err) {
+                    setConnectedUI(false);
+                    showToast(err.message, 'err', 6500);
+                } finally {
+                    el('connectBtn').disabled = false;
+                    el('refreshBtn').disabled = !state.connected;
+                }
+            }
+
+            async function commitFeed(commitMessage) {
+                const c = getConfig();
+                const jsonStr = JSON.stringify(state.feedData, null, 2) + '\n';
+                const res = await ghFetch('/contents/feed.json', {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        message: commitMessage,
+                        content: utf8ToBase64(jsonStr),
+                        sha: state.feedSha,
+                        branch: c.branch
+                    })
+                });
+                if (!res.ok) {
+                    const errBody = await res.json().catch(() => ({}));
+                    if (res.status === 409) {
+                        throw new Error('Conflict: feed.json changed on GitHub. Click "Refresh from GitHub" and try again.');
+                    }
+                    throw new Error(`Commit failed (HTTP ${res.status}): ${errBody.message || 'Unknown error'}`);
+                }
+                const data = await res.json();
+                state.feedSha = data.content.sha;
+                el('headerVerPill').textContent = `v${state.feedData.latestVersion || '—'}`;
+                el('pvVer').textContent = `v${state.feedData.latestVersion || '1.4.4'}`;
+                renderQueue();
+                renderGallery();
+            }
+
+            function getNoticeStatus(n, now) {
+                if (!n || !n.enabled) return { label: 'DISABLED', cls: 'disabled' };
+                const pub = n.publishAt ? Date.parse(n.publishAt) : 0;
+                const exp = n.expiresAt ? Date.parse(n.expiresAt) : Infinity;
+                if (Number.isNaN(pub) || Number.isNaN(exp)) return { label: 'INVALID DATE', cls: 'disabled' };
+                if (pub > now) return { label: 'SCHEDULED', cls: 'scheduled' };
+                if (exp <= now) return { label: 'EXPIRED', cls: 'expired' };
+                return { label: 'LIVE', cls: 'live' };
+            }
+
+            function updateQueueSelection() {
+                document.querySelectorAll('.queue-item').forEach((node) => {
+                    node.classList.toggle('editing', node.dataset.id === state.editingId);
+                });
+            }
+
+            function renderQueue() {
+                const container = el('queueList');
+                if (!state.feedData) {
+                    container.innerHTML = '<div class="hint">Connect to GitHub to view messages.</div>';
+                    return;
+                }
+                const now = Date.now();
+                const notices = state.feedData.notices || [];
+                const seenIds = new Set(notices.map((n) => n.id));
+                const legacy = state.feedData.notice;
+                const hasStandaloneLegacy = legacy && legacy.enabled && legacy.id && !seenIds.has(legacy.id);
+
+                const liveCount = notices.filter((n) => getNoticeStatus(n, now).cls === 'live').length + (hasStandaloneLegacy ? 1 : 0);
+                const schedCount = notices.filter((n) => getNoticeStatus(n, now).cls === 'scheduled').length;
+                el('queueCountPill').textContent = `${liveCount} live • ${schedCount} scheduled`;
+
+                const itemsHtml = [];
+
+                if (hasStandaloneLegacy) {
+                    itemsHtml.push(`
+                        <div class="queue-item" data-id="${escapeHtml(legacy.id)}">
+                            <div class="queue-item-top">
+                                <div class="queue-item-title">${escapeHtml(legacy.title || '(No title)')}</div>
+                                <span class="pill legacy">LEGACY</span>
+                            </div>
+                            <div class="queue-item-meta">${escapeHtml(legacy.text || '')}</div>
+                            <div class="queue-actions">
+                                <button class="btn secondary sm" data-action="import-legacy">Import to Queue</button>
+                                <button class="btn danger sm" data-action="disable-legacy">Disable</button>
+                            </div>
+                        </div>
+                    `);
+                }
+
+                if (notices.length === 0 && !hasStandaloneLegacy) {
+                    container.innerHTML = '<div class="hint">No messages in queue yet. Compose one on the left.</div>';
+                    return;
+                }
+
+                const indexed = notices.map((n, idx) => ({ n, idx }));
+                indexed.sort((a, b) => {
+                    const order = { live: 0, scheduled: 1, disabled: 2, expired: 3 };
+                    const sa = getNoticeStatus(a.n, now).cls;
+                    const sb = getNoticeStatus(b.n, now).cls;
+                    if (order[sa] !== order[sb]) return (order[sa] || 9) - (order[sb] || 9);
+                    const pa = a.n.publishAt ? Date.parse(a.n.publishAt) : 0;
+                    const pb = b.n.publishAt ? Date.parse(b.n.publishAt) : 0;
+                    return pb - pa;
+                });
+
+                for (const { n } of indexed) {
+                    const st = getNoticeStatus(n, now);
+                    const isMirrored = legacy && legacy.enabled && legacy.id === n.id;
+                    const metaParts = [];
+                    if (n.publishAt) metaParts.push(`Go live: ${fmtLocal(n.publishAt)}`);
+                    if (n.expiresAt) metaParts.push(`Expires: ${fmtLocal(n.expiresAt)}`);
+                    if (n.imageUrl) metaParts.push(`Img: ${n.imageUrl}`);
+                    if (isMirrored) metaParts.push('Mirrored to v1.4.3');
+                    metaParts.push(`ID: ${n.id}`);
+
+                    itemsHtml.push(`
+                        <div class="queue-item ${state.editingId === n.id ? 'editing' : ''}" data-id="${escapeHtml(n.id)}">
+                            <div class="queue-item-top">
+                                <div class="queue-item-title">${escapeHtml(n.title || n.text || '(Image only)')}</div>
+                                <span class="pill ${st.cls}">${st.label}</span>
+                            </div>
+                            <div class="queue-item-meta">${escapeHtml(metaParts.join(' • '))}</div>
+                            <div class="queue-actions">
+                                <button class="btn secondary sm" data-action="edit">Edit</button>
+                                <button class="btn secondary sm" data-action="toggle">${n.enabled ? 'Disable' : 'Enable'}</button>
+                                <button class="btn secondary sm" data-action="duplicate">Duplicate</button>
+                                <button class="btn danger sm" data-action="delete">Delete</button>
+                            </div>
+                        </div>
+                    `);
+                }
+
+                container.innerHTML = itemsHtml.join('');
+            }
+
+            function getUsedImagePaths() {
+                const used = new Set();
+                if (!state.feedData) return used;
+                if (state.feedData.notice && state.feedData.notice.imageUrl) used.add(state.feedData.notice.imageUrl.trim());
+                (state.feedData.notices || []).forEach((n) => {
+                    if (n.imageUrl) used.add(n.imageUrl.trim());
+                });
+                return used;
+            }
+
+            function updateGallerySelection() {
+                const current = el('imageUrlInput').value.trim();
+                document.querySelectorAll('.thumb').forEach((node) => {
+                    node.classList.toggle('selected', node.dataset.path === current);
+                });
+            }
+
+            function renderGallery() {
+                const gallery = el('gallery');
+                if (!state.images.length) {
+                    gallery.innerHTML = '<div class="hint" style="grid-column:1/-1;">No images in <code>images/</code> yet.</div>';
+                    return;
+                }
+                const current = el('imageUrlInput').value.trim();
+                const used = getUsedImagePaths();
+                gallery.innerHTML = state.images.map((img) => {
+                    const relPath = `images/${img.name}`;
+                    const src = state.pendingDataUrlMap[relPath] || img.download_url || resolveImagePreviewUrl(relPath);
+                    const inUseTag = used.has(relPath) ? ' (in use)' : '';
+                    return `
+                        <div class="thumb ${current === relPath ? 'selected' : ''}" data-path="${escapeHtml(relPath)}" data-name="${escapeHtml(img.name)}" data-sha="${escapeHtml(img.sha)}" title="${escapeHtml(relPath + inUseTag)}">
+                            <img src="${escapeHtml(src)}" alt="${escapeHtml(img.name)}" loading="lazy">
+                            <div class="thumb-name">${escapeHtml(img.name)}</div>
+                            <button class="thumb-del" type="button" title="Delete image">×</button>
+                        </div>
+                    `;
+                }).join('');
+            }
+
+            function sanitizeFilename(name) {
+                const dot = name.lastIndexOf('.');
+                const base = dot > 0 ? name.slice(0, dot) : name;
+                const ext = dot > 0 ? name.slice(dot).toLowerCase() : '';
+                const cleanBase = base
+                    .trim()
+                    .replace(/\s+/g, '-')
+                    .replace(/[<>:"\/\\|?*#%]+/g, '')
+                    .slice(0, 64) || 'image';
+                return cleanBase + ext;
+            }
+
+            async function resizeIfNeeded(file, enabled) {
+                if (!enabled || !/^image\/(jpeg|png|webp)$/i.test(file.type)) return file;
+                const MAX_W = 960;
+                return new Promise((resolve) => {
+                    const img = new Image();
+                    const objUrl = URL.createObjectURL(file);
+                    img.onload = () => {
+                        URL.revokeObjectURL(objUrl);
+                        if (img.width <= MAX_W) return resolve(file);
+                        const ratio = MAX_W / img.width;
+                        const canvas = document.createElement('canvas');
+                        canvas.width = MAX_W;
+                        canvas.height = Math.round(img.height * ratio);
+                        const ctx = canvas.getContext('2d');
+                        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                        canvas.toBlob((blob) => {
+                            if (blob && blob.size < file.size) resolve(blob);
+                            else resolve(file);
+                        }, file.type, 0.85);
+                    };
+                    img.onerror = () => {
+                        URL.revokeObjectURL(objUrl);
+                        resolve(file);
+                    };
+                    img.src = objUrl;
+                });
+            }
+
+            function blobToBase64(blob) {
+                return new Promise((resolve, reject) => {
+                    const reader = new FileReader();
+                    reader.onload = () => resolve(bytesToBase64(new Uint8Array(reader.result)));
+                    reader.onerror = () => reject(new Error('Failed reading file bytes.'));
+                    reader.readAsArrayBuffer(blob);
+                });
+            }
+
+            function blobToDataUrl(blob) {
+                return new Promise((resolve) => {
+                    const reader = new FileReader();
+                    reader.onload = () => resolve(reader.result);
+                    reader.onerror = () => resolve('');
+                    reader.readAsDataURL(blob);
+                });
+            }
+
+            function handleChosenFile(file) {
+                if (!file || !file.type.startsWith('image/')) {
+                    showToast('Please choose an image file.', 'warn');
+                    return;
+                }
+                state.pendingFile = file;
+                let proposed = sanitizeFilename(file.name);
+                const existingNames = new Set(state.images.map((i) => i.name.toLowerCase()));
+                if (existingNames.has(proposed.toLowerCase())) {
+                    const dot = proposed.lastIndexOf('.');
+                    const stamp = Date.now().toString().slice(-5);
+                    proposed = dot > 0
+                        ? `${proposed.slice(0, dot)}-${stamp}${proposed.slice(dot)}`
+                        : `${proposed}-${stamp}`;
+                }
+                el('uploadFilenameInput').value = proposed;
+                el('uploadImgBtn').disabled = !state.connected;
+            }
+
+            async function uploadPendingImage() {
+                if (!state.connected || !state.pendingFile) return;
+                const rawName = el('uploadFilenameInput').value.trim();
+                const fileName = sanitizeFilename(rawName || state.pendingFile.name);
+                if (!fileName) return showToast('Enter a valid filename.', 'warn');
+
+                const relPath = `images/${fileName}`;
+                const btn = el('uploadImgBtn');
+                btn.disabled = true;
+                btn.textContent = 'Uploading...';
+
+                try {
+                    const processed = await resizeIfNeeded(state.pendingFile, el('resizeToggle').checked);
+                    const b64 = await blobToBase64(processed);
+                    const dataUrl = await blobToDataUrl(processed);
+                    const existing = state.images.find((i) => i.name.toLowerCase() === fileName.toLowerCase());
+                    const c = getConfig();
+                    const body = {
+                        message: `Upload image ${relPath}`,
+                        content: b64,
+                        branch: c.branch
+                    };
+                    if (existing) body.sha = existing.sha;
+
+                    const res = await ghFetch(`/contents/${encodeRepoPath(relPath)}`, {
+                        method: 'PUT',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(body)
+                    });
+                    if (!res.ok) {
+                        const errBody = await res.json().catch(() => ({}));
+                        throw new Error(`Upload HTTP ${res.status}: ${errBody.message || 'Failed'}`);
+                    }
+                    const out = await res.json();
+                    const entry = {
+                        name: out.content.name,
+                        sha: out.content.sha,
+                        download_url: out.content.download_url
+                    };
+                    if (existing) {
+                        Object.assign(existing, entry);
+                    } else {
+                        state.images.push(entry);
+                    }
+                    if (dataUrl) state.pendingDataUrlMap[relPath] = dataUrl;
+                    el('imageUrlInput').value = relPath;
+                    state.pendingFile = null;
+                    el('fileInput').value = '';
+                    el('uploadFilenameInput').value = '';
+                    renderGallery();
+                    updatePreview();
+                    showToast(`Uploaded ${relPath}. Click "Save & Commit to GitHub" to attach it to the message.`, 'ok', 5500);
+                } catch (err) {
+                    showToast(err.message, 'err', 6000);
+                } finally {
+                    btn.textContent = 'Upload & Use';
+                    btn.disabled = !state.connected || !state.pendingFile;
+                }
+            }
+
+            async function deleteGalleryImage(name, sha) {
+                const relPath = `images/${name}`;
+                const used = getUsedImagePaths().has(relPath);
+                const msg = used
+                    ? `"${relPath}" is currently referenced by a message in feed.json! Delete it anyway?`
+                    : `Permanently delete "${relPath}" from GitHub?`;
+                if (!confirm(msg)) return;
+
+                try {
+                    const c = getConfig();
+                    const res = await ghFetch(`/contents/${encodeRepoPath(relPath)}`, {
+                        method: 'DELETE',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            message: `Delete image ${relPath}`,
+                            sha,
+                            branch: c.branch
+                        })
+                    });
+                    if (!res.ok) {
+                        const errBody = await res.json().catch(() => ({}));
+                        throw new Error(`Delete HTTP ${res.status}: ${errBody.message || 'Failed'}`);
+                    }
+                    state.images = state.images.filter((i) => i.name !== name);
+                    if (el('imageUrlInput').value.trim() === relPath) {
+                        el('imageUrlInput').value = '';
+                    }
+                    renderGallery();
+                    updatePreview();
+                    showToast(`Deleted ${relPath}.`, 'ok');
+                } catch (err) {
+                    showToast(err.message, 'err');
+                }
+            }
+
+            function updatePreview() {
+                const title = el('titleInput').value.trim();
+                const text = el('textInput').value;
+                const linkText = el('linkTextInput').value.trim();
+                const linkUrl = el('linkUrlInput').value.trim();
+                const rawImg = el('imageUrlInput').value.trim();
+
+                const isHeb = /[\u0590-\u05FF]/.test(`${title} ${text}`);
+                const pvNotice = el('pvNotice');
+                pvNotice.classList.toggle('rtl', isHeb);
+                pvNotice.classList.toggle('collapsed', state.previewMode === 'collapsed');
+                el('pvShell').classList.toggle('compact', state.previewMode === 'compact');
+
+                el('titleInput').dir = isHeb ? 'rtl' : 'ltr';
+                el('textInput').dir = isHeb ? 'rtl' : 'ltr';
+
+                el('pvNoticeTitle').textContent = title || (isHeb ? 'הודעה' : 'Notice');
+                el('pvNoticeText').textContent = text;
+                el('pvNoticeText').style.display = text.trim() ? 'block' : 'none';
+
+                const imgSrc = resolveImagePreviewUrl(rawImg);
+                const pvImg = el('pvNoticeImg');
+                if (imgSrc) {
+                    if (pvImg.getAttribute('src') !== imgSrc) pvImg.src = imgSrc;
+                    pvImg.style.display = 'block';
+                    pvImg.onerror = () => { pvImg.style.display = 'none'; };
+                } else {
+                    pvImg.removeAttribute('src');
+                    pvImg.style.display = 'none';
+                }
+
+                const pvLink = el('pvNoticeLink');
+                if (linkUrl) {
+                    pvLink.textContent = linkText || 'Open Link';
+                    pvLink.style.display = 'inline-block';
+                } else {
+                    pvLink.style.display = 'none';
+                }
+
+                const noteEl = el('previewScheduleNote');
+                if (!el('enabledInput').checked) {
+                    noteEl.textContent = 'Preview only — message is currently Disabled.';
+                } else if (state.timingMode === 'later' && el('publishAtInput').value) {
+                    const exp = el('expiresAtInput').value ? ` until ${new Date(el('expiresAtInput').value).toLocaleString()}` : '';
+                    noteEl.textContent = `Scheduled for ${new Date(el('publishAtInput').value).toLocaleString()}${exp}`;
+                } else {
+                    const exp = el('expiresAtInput').value ? ` • expires ${new Date(el('expiresAtInput').value).toLocaleString()}` : '';
+                    noteEl.textContent = `Publishes immediately${exp}`;
+                }
+            }
+
+            async function saveNotice() {
+                if (!state.connected || !state.feedData) return;
+                const id = el('idInput').value.trim() || generateNoticeId();
+                const title = el('titleInput').value.trim();
+                const text = el('textInput').value.trim();
+                const imageUrl = el('imageUrlInput').value.trim();
+                const linkText = el('linkTextInput').value.trim();
+                const linkUrl = el('linkUrlInput').value.trim();
+                const enabled = el('enabledInput').checked;
+
+                if (!title && !text && !imageUrl && !linkUrl) {
+                    return showToast('Add at least a title, message text, image, or link.', 'warn');
+                }
+
+                let publishAt = '';
+                if (state.timingMode === 'later') {
+                    publishAt = localInputToIso(el('publishAtInput').value);
+                    if (!publishAt) return showToast('Pick a valid "Go Live At" date and time.', 'warn');
+                }
+                const expiresAt = localInputToIso(el('expiresAtInput').value);
+                if (publishAt && expiresAt && Date.parse(expiresAt) <= Date.parse(publishAt)) {
+                    return showToast('"Auto-Expire At" must be later than "Go Live At".', 'warn');
+                }
+
+                const noticeObj = { id, enabled, title, text, imageUrl, linkText, linkUrl, publishAt, expiresAt };
+                const prevId = state.editingId;
+                const notices = state.feedData.notices;
+
+                if (prevId) {
+                    const idx = notices.findIndex((n) => n.id === prevId);
+                    if (idx !== -1) notices[idx] = noticeObj;
+                    else notices.push(noticeObj);
+                } else {
+                    const dupIdx = notices.findIndex((n) => n.id === id);
+                    if (dupIdx !== -1) {
+                        return showToast(`ID "${id}" already exists. Click Regen for a new ID.`, 'warn');
+                    }
+                    notices.push(noticeObj);
+                }
+
+                const isFuture = publishAt && Date.parse(publishAt) > Date.now();
+                const shouldMirror = state.timingMode === 'now' && !isFuture && el('mirrorLegacyInput').checked;
+
+                if (shouldMirror) {
+                    state.feedData.notice = { enabled, id, title, text, imageUrl, linkText, linkUrl };
+                } else if (state.feedData.notice && (state.feedData.notice.id === prevId || state.feedData.notice.id === id)) {
+                    state.feedData.notice = { enabled: false, id: '', title: '', text: '', imageUrl: '', linkText: '', linkUrl: '' };
+                }
+
+                el('saveNoticeBtn').disabled = true;
+                try {
+                    const action = prevId ? 'Update' : 'Add';
+                    await commitFeed(`${action} notice ${id}`);
+                    state.editingId = id;
+                    el('editorHeading').textContent = 'Edit Message';
+                    el('editingBadge').style.display = 'inline-block';
+                    el('editingBadge').textContent = `Editing: ${id}`;
+                    updateQueueSelection();
+                    showToast(`Committed "${id}" to GitHub.`, 'ok');
+                } catch (err) {
+                    showToast(err.message, 'err', 6500);
+                } finally {
+                    el('saveNoticeBtn').disabled = !state.connected;
+                }
+            }
+
+            async function handleQueueAction(e) {
+                const btn = e.target.closest('button[data-action]');
+                if (!btn || !state.feedData) return;
+                const card = btn.closest('.queue-item');
+                const id = card ? card.dataset.id : '';
+                const action = btn.dataset.action;
+
+                if (action === 'import-legacy') {
+                    const leg = state.feedData.notice;
+                    state.feedData.notices.push({
+                        id: leg.id || generateNoticeId(),
+                        enabled: Boolean(leg.enabled),
+                        title: leg.title || '',
+                        text: leg.text || '',
+                        imageUrl: leg.imageUrl || '',
+                        linkText: leg.linkText || '',
+                        linkUrl: leg.linkUrl || '',
+                        publishAt: '',
+                        expiresAt: ''
+                    });
+                    try {
+                        await commitFeed(`Import legacy notice ${leg.id} into queue`);
+                        showToast('Imported legacy notice into queue.', 'ok');
+                    } catch (err) { showToast(err.message, 'err'); }
+                    return;
+                }
+
+                if (action === 'disable-legacy') {
+                    state.feedData.notice.enabled = false;
+                    try {
+                        await commitFeed('Disable legacy notice');
+                        showToast('Disabled legacy notice.', 'ok');
+                    } catch (err) { showToast(err.message, 'err'); }
+                    return;
+                }
+
+                const idx = state.feedData.notices.findIndex((n) => n.id === id);
+                if (idx === -1) return;
+                const n = state.feedData.notices[idx];
+
+                if (action === 'edit') {
+                    state.editingId = n.id;
+                    el('editorHeading').textContent = 'Edit Message';
+                    el('editingBadge').style.display = 'inline-block';
+                    el('editingBadge').textContent = `Editing: ${n.id}`;
+                    el('enabledInput').checked = Boolean(n.enabled);
+                    el('idInput').value = n.id || '';
+                    el('titleInput').value = n.title || '';
+                    el('textInput').value = n.text || '';
+                    el('linkTextInput').value = n.linkText || '';
+                    el('linkUrlInput').value = n.linkUrl || '';
+                    el('imageUrlInput').value = n.imageUrl || '';
+                    el('expiresAtInput').value = toLocalInputValue(n.expiresAt);
+                    if (n.publishAt) {
+                        setTimingMode('later');
+                        el('publishAtInput').value = toLocalInputValue(n.publishAt);
+                    } else {
+                        setTimingMode('now');
+                        el('publishAtInput').value = '';
+                        el('mirrorLegacyInput').checked = Boolean(state.feedData.notice && state.feedData.notice.id === n.id);
+                    }
+                    updateGallerySelection();
+                    updateQueueSelection();
+                    updatePreview();
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                } else if (action === 'duplicate') {
+                    resetForm();
+                    el('titleInput').value = n.title || '';
+                    el('textInput').value = n.text || '';
+                    el('linkTextInput').value = n.linkText || '';
+                    el('linkUrlInput').value = n.linkUrl || '';
+                    el('imageUrlInput').value = n.imageUrl || '';
+                    updateGallerySelection();
+                    updatePreview();
+                    showToast('Duplicated into editor with a fresh ID.', 'ok');
+                } else if (action === 'toggle') {
+                    n.enabled = !n.enabled;
+                    if (state.feedData.notice && state.feedData.notice.id === n.id) {
+                        state.feedData.notice.enabled = n.enabled;
+                    }
+                    try {
+                        await commitFeed(`${n.enabled ? 'Enable' : 'Disable'} notice ${n.id}`);
+                        showToast(`Notice ${n.enabled ? 'enabled' : 'disabled'}.`, 'ok');
+                    } catch (err) {
+                        n.enabled = !n.enabled;
+                        showToast(err.message, 'err');
+                    }
+                } else if (action === 'delete') {
+                    if (!confirm(`Delete notice "${n.id}" from feed.json?`)) return;
+                    state.feedData.notices.splice(idx, 1);
+                    if (state.feedData.notice && state.feedData.notice.id === n.id) {
+                        state.feedData.notice = { enabled: false, id: '', title: '', text: '', imageUrl: '', linkText: '', linkUrl: '' };
+                    }
+                    try {
+                        await commitFeed(`Delete notice ${n.id}`);
+                        if (state.editingId === n.id) resetForm();
+                        showToast(`Deleted "${n.id}".`, 'ok');
+                    } catch (err) {
+                        showToast(err.message, 'err');
+                    }
+                }
+            }
+
+            async function verifyAndBumpRelease() {
+                if (!state.connected || !state.feedData) return;
+                const statusEl = el('releaseStatus');
+                const setRelStatus = (msg, kind) => {
+                    statusEl.textContent = msg;
+                    statusEl.className = `release-status visible ${kind}`;
+                };
+
+                const targetVer = el('latestVersionInput').value.trim();
+                if (!/^\d+\.\d+\.\d+$/.test(targetVer)) {
+                    return setRelStatus('Enter a valid version like 1.4.4.', 'err');
+                }
+                const files = el('filesListInput').value.split('\n').map((s) => s.trim()).filter(Boolean);
+                if (!files.length) {
+                    return setRelStatus('files list cannot be empty.', 'err');
+                }
+
+                el('bumpVersionBtn').disabled = true;
+                try {
+                    const c = getConfig();
+                    const mainRes = await ghFetch(`/contents/main.js?ref=${encodeURIComponent(c.branch)}&t=${Date.now()}`);
+                    if (!mainRes.ok) throw new Error(`Could not read main.js from GitHub (HTTP ${mainRes.status}).`);
+                    const mainMeta = await mainRes.json();
+                    const mainCode = base64ToUtf8(mainMeta.content);
+                    const verMatch = mainCode.match(/const\s+PLUGIN_VERSION\s*=\s*["']([^"']+)["']/);
+                    const codeVer = verMatch ? verMatch[1] : null;
+
+                    if (codeVer !== targetVer) {
+                        return setRelStatus(
+                            `Blocked: GitHub's main.js currently has PLUGIN_VERSION = "${codeVer || 'not found'}", ` +
+                            `not "${targetVer}". Update main.js on GitHub first so clients don't enter a daily reload loop.`,
+                            'err'
+                        );
+                    }
+
+                    let manifestWarn = '';
+                    const manRes = await ghFetch(`/contents/CSXS/manifest.xml?ref=${encodeURIComponent(c.branch)}&t=${Date.now()}`);
+                    if (manRes.ok) {
+                        const manMeta = await manRes.json();
+                        const manXml = base64ToUtf8(manMeta.content);
+                        const manMatch = manXml.match(/ExtensionBundleVersion=["']([^"']+)["']/);
+                        if (manMatch && manMatch[1] !== targetVer) {
+                            manifestWarn = ` (Note: CSXS/manifest.xml is still ${manMatch[1]}.)`;
+                        }
+                    }
+
+                    state.feedData.latestVersion = targetVer;
+                    state.feedData.files = files;
+                    await commitFeed(`Set release latestVersion to v${targetVer}`);
+                    setRelStatus(`Verified main.js matches v${targetVer} and updated feed.json.${manifestWarn}`, manifestWarn ? 'warn' : 'ok');
+                    showToast(`Release set to v${targetVer}.`, 'ok');
+                } catch (err) {
+                    setRelStatus(err.message, 'err');
+                } finally {
+                    el('bumpVersionBtn').disabled = !state.connected;
+                }
+            }
+
+            // Wire events
+            el('tzLabel').textContent = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local';
+            loadConfig();
+            resetForm();
+
+            el('connectBtn').addEventListener('click', loadFeedAndImages);
+            el('refreshBtn').addEventListener('click', loadFeedAndImages);
+            el('forgetTokenBtn').addEventListener('click', () => {
+                localStorage.removeItem(LS.token);
+                el('tokenInput').value = '';
+                setConnectedUI(false);
+                showToast('Saved token cleared from browser.', 'ok');
+            });
+
+            el('regenIdBtn').addEventListener('click', () => { el('idInput').value = generateNoticeId(); });
+            el('resetFormBtn').addEventListener('click', resetForm);
+            el('clearImgBtn').addEventListener('click', () => {
+                el('imageUrlInput').value = '';
+                updateGallerySelection();
+                updatePreview();
+            });
+            el('clearExpireBtn').addEventListener('click', () => {
+                el('expiresAtInput').value = '';
+                updatePreview();
+            });
+
+            el('timingNowBtn').addEventListener('click', () => setTimingMode('now'));
+            el('timingLaterBtn').addEventListener('click', () => setTimingMode('later'));
+
+            ['enabledInput', 'titleInput', 'textInput', 'linkTextInput', 'linkUrlInput', 'imageUrlInput', 'publishAtInput', 'expiresAtInput'].forEach((id) => {
+                el(id).addEventListener('input', () => {
+                    if (id === 'imageUrlInput') updateGallerySelection();
+                    updatePreview();
+                });
+            });
+
+            el('pvExpandedBtn').addEventListener('click', () => { setPreviewMode('expanded'); });
+            el('pvCollapsedBtn').addEventListener('click', () => { setPreviewMode('collapsed'); });
+            el('pvCompactBtn').addEventListener('click', () => { setPreviewMode('compact'); });
+
+            function setPreviewMode(mode) {
+                state.previewMode = mode;
+                el('pvExpandedBtn').classList.toggle('active', mode === 'expanded');
+                el('pvCollapsedBtn').classList.toggle('active', mode === 'collapsed');
+                el('pvCompactBtn').classList.toggle('active', mode === 'compact');
+                updatePreview();
+            }
+
+            const dz = el('dropzone');
+            dz.addEventListener('click', () => el('fileInput').click());
+            dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('dragover'); });
+            dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
+            dz.addEventListener('drop', (e) => {
+                e.preventDefault();
+                dz.classList.remove('dragover');
+                if (e.dataTransfer.files && e.dataTransfer.files[0]) handleChosenFile(e.dataTransfer.files[0]);
+            });
+            el('fileInput').addEventListener('change', (e) => {
+                if (e.target.files && e.target.files[0]) handleChosenFile(e.target.files[0]);
+            });
+            el('uploadImgBtn').addEventListener('click', uploadPendingImage);
+
+            el('gallery').addEventListener('click', (e) => {
+                const delBtn = e.target.closest('.thumb-del');
+                const thumb = e.target.closest('.thumb');
+                if (!thumb) return;
+                if (delBtn) {
+                    e.stopPropagation();
+                    deleteGalleryImage(thumb.dataset.name, thumb.dataset.sha);
+                    return;
+                }
+                el('imageUrlInput').value = thumb.dataset.path;
+                updateGallerySelection();
+                updatePreview();
+            });
+
+            el('queueList').addEventListener('click', handleQueueAction);
+            el('saveNoticeBtn').addEventListener('click', saveNotice);
+            el('bumpVersionBtn').addEventListener('click', verifyAndBumpRelease);
+
+            if (el('tokenInput').value.trim()) {
+                loadFeedAndImages();
+            }
+        })();
+    </script>
+</body>
+</html>
