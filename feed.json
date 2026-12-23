@@ -18,7 +18,7 @@
   "notices": [
     {
       "id": "release-144",
-      "enabled": true,
+      "enabled": false,
       "title": "עדכון v1.4.4",
       "text": "תמיכה בתזמון הודעות ותמונות דרך ממשק הניהול.",
       "imageUrl": "",
