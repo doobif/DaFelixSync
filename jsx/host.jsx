@@ -60,6 +60,48 @@ function daFelix_getProjectItems() {
     return list.join("|||");
 }
 
+function daFelix_collectAllItemNames(bin, names) {
+    for (var i = 0; i < bin.children.numItems; i++) {
+        var item = bin.children[i];
+        if (item.type === ProjectItemType.BIN) {
+            daFelix_collectAllItemNames(item, names);
+        } else {
+            var isSeq = false;
+            try {
+                isSeq = Boolean(item.isSequence && item.isSequence());
+            } catch (e) {}
+            if (isSeq) continue;
+
+            try {
+                if (item.name && item.name !== "") {
+                    names.push(encodeURIComponent(item.name));
+                }
+            } catch (e) {}
+        }
+    }
+}
+
+function daFelix_getAllItemNames() {
+    if (!app.project) return "";
+    var names = [];
+    daFelix_collectAllItemNames(app.project.rootItem, names);
+    return names.join("|||");
+}
+
+function daFelix_getSequenceNames() {
+    if (!app.project || !app.project.sequences) return "";
+    var names = [];
+    for (var i = 0; i < app.project.sequences.numSequences; i++) {
+        try {
+            var seq = app.project.sequences[i];
+            if (seq && seq.name && seq.name !== "") {
+                names.push(encodeURIComponent(seq.name));
+            }
+        } catch (e) {}
+    }
+    return names.join("|||");
+}
+
 function daFelix_findOrCreateBin(parentBin, binName, colorIndex) {
     for (var i = 0; i < parentBin.children.numItems; i++) {
         var child = parentBin.children[i];

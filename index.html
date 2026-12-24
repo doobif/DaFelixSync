@@ -4,20 +4,31 @@
     <meta charset="UTF-8">
     <title>DaFelix Sync</title>
     <style>
+        html, body {
+            height: 100%;
+            margin: 0;
+        }
+        * {
+            box-sizing: border-box;
+        }
         body {
             background-color: #1e1e1e;
             color: #e0e0e0;
             font-family: "Segoe UI", Arial, sans-serif;
-            margin: 0;
             padding: 10px 12px;
             font-size: 12px;
             user-select: none;
+            display: flex;
+            flex-direction: column;
+            overflow-y: auto;
+            overflow-x: hidden;
         }
         .header {
             display: flex;
             justify-content: space-between;
             align-items: center;
             margin-bottom: 8px;
+            flex-shrink: 0;
         }
         .title {
             font-size: 14px;
@@ -83,6 +94,7 @@
             font-size: 11px;
             direction: ltr;
             text-align: left;
+            flex-shrink: 0;
         }
         .update-bar.visible { display: flex; }
         .update-now-btn {
@@ -99,110 +111,9 @@
         .update-now-btn:hover { background: #2ecc71; }
         .update-now-btn:disabled { background: #555; cursor: default; }
 
-        /* כרטיס הודעות מתכווץ (ללא סגירה לצמיתות) */
-        .notice-card {
-            display: none;
-            background: #2a2136;
-            border: 1px solid #7B3AB4;
-            border-radius: 6px;
-            padding: 7px 8px;
-            margin-bottom: 8px;
-            direction: ltr;
-            text-align: left;
-            position: relative;
-        }
-        .notice-card.rtl {
-            direction: rtl;
-            text-align: right;
-        }
-        .notice-card.visible { display: block; }
-        .notice-card.collapsed {
-            padding: 4px 8px;
-        }
-        .notice-top {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            gap: 6px;
-            cursor: pointer;
-        }
-        .notice-title {
-            font-weight: bold;
-            font-size: 11px;
-            color: #e2c6ff;
-            flex: 1;
-            white-space: nowrap;
-            overflow: hidden;
-            text-overflow: ellipsis;
-        }
-        .notice-title.fallback-title {
-            display: none;
-        }
-        .notice-card.collapsed .notice-title.fallback-title {
-            display: block;
-        }
-        .notice-toggle {
-            background: #38284b;
-            border: 1px solid #5e3d85;
-            color: #e2c6ff;
-            border-radius: 4px;
-            width: 24px;
-            height: 20px;
-            padding: 0;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            cursor: pointer;
+        .compact-row {
             flex-shrink: 0;
-            transition: background 0.15s ease, border-color 0.15s ease;
         }
-        .notice-toggle:hover {
-            background: #4d356b;
-            border-color: #a970ff;
-            color: #fff;
-        }
-        .notice-toggle svg {
-            width: 11px;
-            height: 11px;
-            transition: transform 0.18s ease;
-        }
-        .notice-card.collapsed .notice-toggle svg {
-            transform: rotate(180deg);
-        }
-        .notice-body {
-            margin-top: 4px;
-        }
-        .notice-card.collapsed .notice-body {
-            display: none;
-        }
-        .notice-text {
-            font-size: 11px;
-            color: #ddd;
-            line-height: 1.35;
-        }
-        .notice-img {
-            display: none;
-            width: 100%;
-            height: auto;
-            max-height: 220px;
-            object-fit: contain;
-            background: #1b1424;
-            border-radius: 4px;
-            margin-top: 6px;
-        }
-        .notice-link {
-            display: none;
-            margin-top: 6px;
-            background: #7B3AB4;
-            color: #fff;
-            text-decoration: none;
-            padding: 3px 8px;
-            border-radius: 3px;
-            font-size: 10px;
-            font-weight: bold;
-        }
-        .notice-link:hover { background: #934fd1; }
-
         .box {
             background: #2b2b2b;
             border-radius: 6px;
@@ -282,7 +193,8 @@
         button.action-btn.secondary { background: #444; }
         button.action-btn.secondary:hover { background: #555; }
         #log {
-            height: 80px;
+            height: 64px;
+            flex-shrink: 0;
             overflow-y: auto;
             background: #141414;
             padding: 6px;
@@ -294,12 +206,157 @@
             text-align: left;
         }
 
+        /* כרטיס הודעות בתחתית — מתכווץ ונפרס בהתאם לגודל החלון */
+        .notice-card {
+            display: none;
+            flex: 0 0 auto;
+            flex-direction: column;
+            background: #2a2136;
+            border: 1px solid #7B3AB4;
+            border-radius: 6px;
+            padding: 7px 8px;
+            margin-top: 8px;
+            margin-bottom: 0;
+            direction: ltr;
+            text-align: left;
+            position: relative;
+        }
+        .notice-card.rtl {
+            direction: rtl;
+            text-align: right;
+        }
+        .notice-card.visible {
+            display: flex;
+        }
+        .notice-card.visible.has-image {
+            flex: 1 1 auto;
+            min-height: 0;
+        }
+        .notice-card.collapsed {
+            flex: 0 0 auto !important;
+            padding: 4px 8px;
+        }
+        .notice-top {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 6px;
+            cursor: pointer;
+            flex-shrink: 0;
+        }
+        .notice-title {
+            font-weight: bold;
+            font-size: 11px;
+            color: #e2c6ff;
+            flex: 1;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .notice-title.fallback-title {
+            display: none;
+        }
+        .notice-card.collapsed .notice-title.fallback-title {
+            display: block;
+        }
+        .notice-toggle {
+            background: #38284b;
+            border: 1px solid #5e3d85;
+            color: #e2c6ff;
+            border-radius: 4px;
+            width: 24px;
+            height: 20px;
+            padding: 0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            flex-shrink: 0;
+            transition: background 0.15s ease, border-color 0.15s ease;
+        }
+        .notice-toggle:hover {
+            background: #4d356b;
+            border-color: #a970ff;
+            color: #fff;
+        }
+        .notice-toggle svg {
+            width: 11px;
+            height: 11px;
+            transition: transform 0.18s ease;
+        }
+        .notice-card.collapsed .notice-toggle svg {
+            transform: rotate(180deg);
+        }
+        .notice-body {
+            flex: 1 1 auto;
+            min-height: 0;
+            display: flex;
+            flex-direction: column;
+            margin-top: 4px;
+        }
+        .notice-card.collapsed .notice-body {
+            display: none;
+        }
+        .notice-text {
+            font-size: 11px;
+            color: #ddd;
+            line-height: 1.35;
+            flex-shrink: 0;
+            white-space: pre-wrap;
+        }
+        /* מיכל תמונה גמיש: מציג את התמונה בשלמותה, מוגדלת לפי החלון וללא שוליים כהים מיותרים */
+        .notice-img-wrap {
+            display: none;
+            position: relative;
+            flex: 1 1 auto;
+            width: 100%;
+            min-height: 160px;
+            margin-top: 6px;
+            overflow: hidden;
+        }
+        .notice-img-wrap.visible {
+            display: block;
+        }
+        .notice-img {
+            position: absolute;
+            top: 0;
+            right: 0;
+            bottom: 0;
+            left: 0;
+            margin: auto;
+            max-width: 100%;
+            max-height: 100%;
+            width: auto;
+            height: auto;
+            border-radius: 4px;
+            display: block;
+        }
+        .notice-link {
+            display: none;
+            align-self: flex-start;
+            flex-shrink: 0;
+            margin-top: 6px;
+            background: #7B3AB4;
+            color: #fff;
+            text-decoration: none;
+            padding: 3px 8px;
+            border-radius: 3px;
+            font-size: 10px;
+            font-weight: bold;
+        }
+        .notice-link:hover { background: #934fd1; }
+
         /* מצב קומפקטי */
         body.compact { padding: 6px 8px; }
         body.compact .header { margin-bottom: 5px; }
         body.compact .title { font-size: 12px; }
         body.compact .update-bar { padding: 3px 6px; margin-bottom: 5px; font-size: 10px; }
-        body.compact .notice-card { padding: 4px 6px; margin-bottom: 5px; }
+        body.compact .notice-card {
+            flex: 0 0 auto !important;
+            padding: 4px 6px;
+            margin-top: 5px;
+            margin-bottom: 0;
+        }
         body.compact .notice-body,
         body.compact .label,
         body.compact #rootPath,
@@ -319,7 +376,7 @@
     <div class="header">
         <div class="title">
             <span id="dot" class="status-dot"></span>DaFelix Sync
-            <span id="versionTag" class="version-tag">v1.4.3</span>
+            <span id="versionTag" class="version-tag">v1.4.5</span>
         </div>
         <button id="compactBtn" class="compact-toggle" title="Toggle Compact Mode" aria-label="Toggle Compact Mode">
             <svg viewBox="0 0 16 16" fill="currentColor">
@@ -331,22 +388,6 @@
     <div id="updateBar" class="update-bar">
         <span id="updateLabel">New version available!</span>
         <button id="updateNowBtn" class="update-now-btn">Update Now</button>
-    </div>
-
-    <div id="noticeCard" class="notice-card">
-        <div id="noticeTop" class="notice-top" title="Click to expand/collapse notice">
-            <div id="noticeTitle" class="notice-title"></div>
-            <button id="noticeToggleBtn" class="notice-toggle" title="Expand / Collapse Notice" aria-label="Expand or Collapse Notice">
-                <svg viewBox="0 0 16 16" fill="currentColor">
-                    <path d="M8 3.8L14 11.4H2L8 3.8Z"/>
-                </svg>
-            </button>
-        </div>
-        <div id="noticeBody" class="notice-body">
-            <div id="noticeText" class="notice-text"></div>
-            <img id="noticeImg" class="notice-img" alt="">
-            <a id="noticeLink" class="notice-link" href="#">Open</a>
-        </div>
     </div>
 
     <div class="compact-row">
@@ -389,6 +430,24 @@
     </div>
 
     <div id="log">Ready.</div>
+
+    <div id="noticeCard" class="notice-card">
+        <div id="noticeTop" class="notice-top" title="Click to expand/collapse notice">
+            <div id="noticeTitle" class="notice-title"></div>
+            <button id="noticeToggleBtn" class="notice-toggle" title="Expand / Collapse Notice" aria-label="Expand or Collapse Notice">
+                <svg viewBox="0 0 16 16" fill="currentColor">
+                    <path d="M8 3.8L14 11.4H2L8 3.8Z"/>
+                </svg>
+            </button>
+        </div>
+        <div id="noticeBody" class="notice-body">
+            <div id="noticeText" class="notice-text"></div>
+            <div id="noticeImgWrap" class="notice-img-wrap">
+                <img id="noticeImg" class="notice-img" alt="">
+            </div>
+            <a id="noticeLink" class="notice-link" href="#">Open</a>
+        </div>
+    </div>
 
     <script src="main.js"></script>
 </body>

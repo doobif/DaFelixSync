@@ -10,7 +10,7 @@ const { execFile } = require('child_process');
 // ==========================================
 // Constants & GitHub Feed URL
 // ==========================================
-const PLUGIN_VERSION = "1.4.4";
+const PLUGIN_VERSION = "1.4.5";
 const REMOTE_FEED_URL = "https://raw.githubusercontent.com/doobif/DaFelixSync/refs/heads/main/feed.json";
 
 const BASE_SCAN_INTERVAL_MS = 4000;
@@ -31,6 +31,12 @@ const IMPORT_BATCH_SIZE = 12;
 const MAX_EXTERNAL_PER_TICK = 5;
 const MAX_DEBUG_LOG_BYTES = 512 * 1024;
 
+// Deep metadata reading limits
+const META_MAX_SINGLE_BOX = 16 * 1024 * 1024;
+const META_MAX_TOTAL_BYTES = 32 * 1024 * 1024;
+const FALLBACK_HEAD_BYTES = 2 * 1024 * 1024;
+const FALLBACK_TAIL_BYTES = 8 * 1024 * 1024;
+
 const PROJECT_CONFIGS_KEY = "dafelix_project_configs_v2";
 const DEFAULT_MODE_KEY = "dafelix_default_mode_v2";
 const COMPACT_MODE_KEY = "dafelix_compact_v1";
@@ -49,7 +55,13 @@ const IGNORED_FOLDERS_LOWER = new Set([
     'adobe premiere pro captured video',
     'motion graphics template media',
     '$recycle.bin',
-    'system volume information'
+    'system volume information',
+    '.git',
+    'node_modules',
+    'venv',
+    '.venv',
+    '__pycache__',
+    'site-packages'
 ]);
 
 const ALLOWED_EXTENSIONS = new Set([
@@ -59,10 +71,13 @@ const ALLOWED_EXTENSIONS = new Set([
     '.prtextstyle'
 ]);
 
+// Video/audio only — exported still frames (PNG/JPG/etc.) stay imported as requested
 const XMP_CHECK_EXTENSIONS = new Set([
     '.mp4', '.mov', '.mxf', '.avi', '.mkv', '.mts', '.ts',
     '.wav', '.mp3', '.aac', '.m4a', '.aif', '.aiff'
 ]);
+
+const TEMP_UUID_AUDIO_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 let isPaused = false;
 let isSyncing = false;
@@ -81,6 +96,7 @@ let currentNoticeId = "";
 let silentUpdateFailedVer = "";
 let loggedJsxError = false;
 let warnedScanLimitForRoot = "";
+let warnedUnsafeRoot = "";
 let hasLoggedFirstSyncForRoot = false;
 
 const dotEl = document.getElementById('dot');
@@ -94,6 +110,7 @@ const noticeCardEl = document.getElementById('noticeCard');
 const noticeTopEl = document.getElementById('noticeTop');
 const noticeTitleEl = document.getElementById('noticeTitle');
 const noticeTextEl = document.getElementById('noticeText');
+const noticeImgWrapEl = document.getElementById('noticeImgWrap');
 const noticeImgEl = document.getElementById('noticeImg');
 const noticeLinkEl = document.getElementById('noticeLink');
 const modeSameBtn = document.getElementById('modeSameBtn');
@@ -208,7 +225,7 @@ async function ensureHostJsxLoaded() {
 }
 
 // ==========================================
-// Notice Card State & Timed Queue Scheduling (Option A)
+// Notice Card State & Timed Queue Scheduling
 // ==========================================
 function loadNoticeState() {
     try {
@@ -238,6 +255,22 @@ if (noticeTopEl) {
         const nextCollapsed = !noticeCardEl.classList.contains('collapsed');
         setNoticeCollapsed(nextCollapsed);
     });
+}
+
+function hideNoticeImage() {
+    if (noticeImgEl) noticeImgEl.removeAttribute('src');
+    if (noticeImgWrapEl) noticeImgWrapEl.classList.remove('visible');
+    if (noticeCardEl) noticeCardEl.classList.remove('has-image');
+}
+
+function showNoticeImage(url) {
+    if (!noticeImgEl || !noticeImgWrapEl) return;
+    if (noticeImgEl.getAttribute('src') !== url) {
+        noticeImgEl.src = url;
+    }
+    noticeImgWrapEl.classList.add('visible');
+    if (noticeCardEl) noticeCardEl.classList.add('has-image');
+    noticeImgEl.onerror = () => { hideNoticeImage(); };
 }
 
 function resolveNoticeImageUrl(rawValue) {
@@ -332,7 +365,6 @@ function selectActiveNoticeAndNextTransition(data, now) {
         return { active: activeCandidates[0].notice, nextTransitionMs };
     }
 
-    // Legacy single notice fallback ONLY when its ID isn't already managed in data.notices
     const legacy = data.notice;
     if (legacy && typeof legacy === 'object' && legacy.enabled) {
         const legacyId = String(legacy.id || legacy.title || legacy.text || legacy.imageUrl || "");
@@ -352,7 +384,7 @@ function scheduleNextNoticeTransition(nextTransitionMs) {
     if (!nextTransitionMs || !Number.isFinite(nextTransitionMs)) return;
 
     const delay = Math.max(1000, nextTransitionMs - Date.now() + 250);
-    const MAX_TIMEOUT_MS = 24 * 60 * 60 * 1000; // stay safely below 32-bit setTimeout limit (~24.8 days)
+    const MAX_TIMEOUT_MS = 24 * 60 * 60 * 1000;
     const boundedDelay = Math.min(delay, MAX_TIMEOUT_MS);
 
     noticeTransitionTimer = setTimeout(() => {
@@ -381,14 +413,9 @@ function renderActiveNoticeFromFeed() {
 
             const resolvedImg = resolveNoticeImageUrl(notice.imageUrl);
             if (resolvedImg) {
-                if (noticeImgEl.getAttribute('src') !== resolvedImg) {
-                    noticeImgEl.src = resolvedImg;
-                }
-                noticeImgEl.style.display = "block";
-                noticeImgEl.onerror = () => { noticeImgEl.style.display = "none"; };
+                showNoticeImage(resolvedImg);
             } else {
-                noticeImgEl.removeAttribute('src');
-                noticeImgEl.style.display = "none";
+                hideNoticeImage();
             }
 
             if (notice.linkUrl) {
@@ -416,6 +443,7 @@ function renderActiveNoticeFromFeed() {
         }
     } else {
         currentNoticeId = "";
+        hideNoticeImage();
         noticeCardEl.classList.remove('visible');
     }
 
@@ -642,10 +670,8 @@ async function checkRemoteFeed(forceUpdateCheck = false) {
     if (!data || typeof data !== 'object') return;
     latestRemoteFeed = data;
 
-    // 1. Render active notice from scheduled queue (or legacy fallback) & arm exact flip timer
     renderActiveNoticeFromFeed();
 
-    // 2. Daily silent auto-update check (or immediate on Shift+Sync)
     const now = Date.now();
     const lastCheck = parseInt(localStorage.getItem(LAST_AUTO_UPDATE_KEY) || "0", 10) || 0;
     const isDueForDailyCheck = forceUpdateCheck || (now - lastCheck >= AUTO_UPDATE_INTERVAL_MS);
@@ -676,7 +702,7 @@ function applyCompactState(isCompact) {
     document.body.classList.toggle('compact', isCompact);
     try {
         if (window.__adobe_cep__ && window.__adobe_cep__.resizeContent) {
-            window.__adobe_cep__.resizeContent(280, isCompact ? 82 : 320);
+            window.__adobe_cep__.resizeContent(280, isCompact ? 96 : 360);
         }
     } catch (e) {}
 }
@@ -690,7 +716,7 @@ if (compactBtn) {
 }
 
 // ==========================================
-// Folder Modes & File Size Persistence
+// Folder Modes, Safety Guards & File Size Persistence
 // ==========================================
 function loadKnownSizes() {
     try {
@@ -774,6 +800,32 @@ async function pathExistsAsync(p) {
     }
 }
 
+function normalizeForCompare(p) {
+    return path.resolve(p).replace(/[\\\/]+$/, '').toLowerCase();
+}
+
+function isDangerousWatchRoot(dirPath) {
+    if (!dirPath) return true;
+    const resolved = path.resolve(dirPath);
+    const rootPart = path.parse(resolved).root;
+    if (normalizeForCompare(resolved) === normalizeForCompare(rootPart)) return true;
+
+    const home = os.homedir();
+    const blocked = new Set([
+        normalizeForCompare(home),
+        normalizeForCompare(path.join(home, 'Desktop')),
+        normalizeForCompare(path.join(home, 'Documents')),
+        normalizeForCompare(path.join(home, 'Downloads')),
+        normalizeForCompare(path.join(home, 'Pictures')),
+        normalizeForCompare(path.join(home, 'Music')),
+        normalizeForCompare(path.join(home, 'Movies')),
+        normalizeForCompare(path.join(home, 'Videos')),
+        normalizeForCompare('/Users'),
+        normalizeForCompare('C:\\Users')
+    ]);
+    return blocked.has(normalizeForCompare(resolved));
+}
+
 async function resolveWatchFolderAsync(projPath, config) {
     const projDir = path.dirname(projPath);
     if (config.mode === 'custom') {
@@ -789,7 +841,7 @@ async function resolveWatchFolderAsync(projPath, config) {
 }
 
 // ==========================================
-// Async XMP Own-Export Detection & Temp Export Guard
+// Deep ISOBMFF + XMP Own-Export Detection & Temp UUID Guard
 // ==========================================
 function decodeXmlEntities(str) {
     return str
@@ -806,29 +858,257 @@ function decodeXmlEntities(str) {
         .replace(/&apos;/g, "'");
 }
 
-async function readHeadAndTailTextAsync(fullPath) {
-    const HEAD_BYTES = 512 * 1024;
-    const TAIL_BYTES = 1024 * 1024;
+function safeDecodePercent(str) {
+    return str.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seq) => {
+        try { return decodeURIComponent(seq); } catch (e) { return seq; }
+    });
+}
+
+function normalizeMetaStr(str) {
+    return safeDecodePercent(decodeXmlEntities(String(str || "")))
+        .replace(/\\\\\?\\/g, '')
+        .replace(/\\/g, '/')
+        .replace(/file:\/\/(?:localhost)?\/?/gi, '')
+        .normalize('NFC')
+        .toLowerCase();
+}
+
+function readUInt64BE(buf, offset) {
+    const hi = buf.readUInt32BE(offset);
+    const lo = buf.readUInt32BE(offset + 4);
+    return hi * 4294967296 + lo;
+}
+
+function decodeMetadataBuffer(buf) {
+    if (!buf || buf.length === 0) return "";
+    const utf8Text = buf.toString('utf8');
+    const hasUtf16Marker =
+        buf.indexOf(Buffer.from('creatorAtom', 'utf16le')) !== -1 ||
+        buf.indexOf(Buffer.from('<x:xmpmeta', 'utf16le')) !== -1 ||
+        buf.indexOf(Buffer.from('.prproj', 'utf16le')) !== -1;
+    if (hasUtf16Marker) {
+        return utf8Text + "\n" + buf.toString('utf16le');
+    }
+    return utf8Text;
+}
+
+function stripTagBlocks(xml, tagName) {
+    const openToken = `<${tagName}`;
+    const closeToken = `</${tagName}>`;
+    let out = "";
+    let pos = 0;
+
+    while (pos < xml.length) {
+        const start = xml.indexOf(openToken, pos);
+        if (start === -1) {
+            out += xml.slice(pos);
+            break;
+        }
+        const nextCh = xml[start + openToken.length];
+        if (nextCh && !/[\s>\/]/.test(nextCh)) {
+            out += xml.slice(pos, start + openToken.length);
+            pos = start + openToken.length;
+            continue;
+        }
+        out += xml.slice(pos, start);
+        const openEnd = xml.indexOf('>', start);
+        if (openEnd === -1) break;
+        if (xml[openEnd - 1] === '/') {
+            pos = openEnd + 1;
+            continue;
+        }
+        const close = xml.indexOf(closeToken, openEnd + 1);
+        if (close === -1) break;
+        pos = close + closeToken.length;
+    }
+    return out;
+}
+
+async function readBoxRangeAsync(fh, startOffset, length, stateObj) {
+    if (length <= 0 || stateObj.bytesRead >= META_MAX_TOTAL_BYTES) return;
+    const allowed = Math.min(length, META_MAX_SINGLE_BOX, META_MAX_TOTAL_BYTES - stateObj.bytesRead);
+    if (allowed <= 0) return;
+
+    const buf = Buffer.alloc(allowed);
+    const { bytesRead } = await fh.read(buf, 0, allowed, startOffset);
+    if (bytesRead > 0) {
+        stateObj.bytesRead += bytesRead;
+        const slice = bytesRead === buf.length ? buf : buf.subarray(0, bytesRead);
+        stateObj.chunks.push(decodeMetadataBuffer(slice));
+    }
+}
+
+async function walkIsoChildrenAsync(fh, start, end, depth, parentType, stateObj) {
+    if (depth > 4 || stateObj.bytesRead >= META_MAX_TOTAL_BYTES) return;
+
+    let offset = start;
+    const hdr = Buffer.alloc(16);
+    const knownMetaChildren = new Set(['hdlr', 'keys', 'ilst', 'uuid', 'XMP_', 'xmp ', 'dinf', 'pitm', 'iinf', 'iloc', 'idat', 'iref']);
+
+    while (offset + 8 <= end) {
+        const toRead = Math.min(16, end - offset);
+        const { bytesRead } = await fh.read(hdr, 0, toRead, offset);
+        if (bytesRead < 8) break;
+
+        const size32 = hdr.readUInt32BE(0);
+        const type = hdr.toString('latin1', 4, 8);
+        if (!/^[\x20-\x7e\xa9]{4}$/.test(type)) break;
+
+        let headerSize = 8;
+        let boxSize = size32;
+        if (size32 === 1) {
+            if (bytesRead < 16) break;
+            headerSize = 16;
+            boxSize = readUInt64BE(hdr, 8);
+        } else if (size32 === 0) {
+            boxSize = end - offset;
+        }
+        if (boxSize < headerSize || offset + boxSize > end) break;
+
+        const payloadStart = offset + headerSize;
+        const payloadEnd = offset + boxSize;
+        const payloadLen = payloadEnd - payloadStart;
+
+        if (parentType === 'moov') {
+            if (type === 'udta' || type === 'meta' || type === 'trak') {
+                let childStart = payloadStart;
+                if (type === 'meta' && payloadLen >= 8) {
+                    const peek = Buffer.alloc(8);
+                    await fh.read(peek, 0, 8, payloadStart);
+                    if (peek.readUInt32BE(0) === 0 && knownMetaChildren.has(peek.toString('latin1', 4, 8))) {
+                        childStart += 4;
+                    }
+                }
+                stateObj.boxes.push(`moov/${type}`);
+                await walkIsoChildrenAsync(fh, childStart, payloadEnd, depth + 1, type, stateObj);
+            } else if (type === 'uuid' || type === 'XMP_' || type === 'xmp ') {
+                stateObj.boxes.push(`moov/${type}`);
+                await readBoxRangeAsync(fh, payloadStart, payloadLen, stateObj);
+            }
+        } else if (parentType === 'trak') {
+            if (type === 'udta' || type === 'meta') {
+                let childStart = payloadStart;
+                if (type === 'meta' && payloadLen >= 8) {
+                    const peek = Buffer.alloc(8);
+                    await fh.read(peek, 0, 8, payloadStart);
+                    if (peek.readUInt32BE(0) === 0 && knownMetaChildren.has(peek.toString('latin1', 4, 8))) {
+                        childStart += 4;
+                    }
+                }
+                await walkIsoChildrenAsync(fh, childStart, payloadEnd, depth + 1, type, stateObj);
+            } else if (type === 'uuid' || type === 'XMP_' || type === 'xmp ') {
+                stateObj.boxes.push(`trak/${type}`);
+                await readBoxRangeAsync(fh, payloadStart, payloadLen, stateObj);
+            }
+        } else if (parentType === 'udta' || parentType === 'meta') {
+            if (type === 'meta' && payloadLen >= 8) {
+                let childStart = payloadStart;
+                const peek = Buffer.alloc(8);
+                await fh.read(peek, 0, 8, payloadStart);
+                if (peek.readUInt32BE(0) === 0 && knownMetaChildren.has(peek.toString('latin1', 4, 8))) {
+                    childStart += 4;
+                }
+                await walkIsoChildrenAsync(fh, childStart, payloadEnd, depth + 1, 'meta', stateObj);
+            } else {
+                // Read every leaf metadata box inside udta/meta (XMP_, uuid, ©too, ©swr, ilst, keys, etc.)
+                if (payloadLen > 0 && payloadLen <= META_MAX_SINGLE_BOX) {
+                    await readBoxRangeAsync(fh, payloadStart, payloadLen, stateObj);
+                }
+            }
+        }
+
+        offset += boxSize;
+    }
+}
+
+async function readDeepFileMetadataAsync(fullPath) {
+    const stateObj = { chunks: [], bytesRead: 0, boxes: [], isIso: false };
     let fh;
     try {
         fh = await fsp.open(fullPath, 'r');
         const st = await fh.stat();
-        const size = st.size;
-        if (size <= 0) return "";
+        const fileSize = st.size;
+        if (fileSize <= 0) return stateObj;
 
-        if (size <= HEAD_BYTES + TAIL_BYTES) {
-            const buf = Buffer.alloc(size);
-            await fh.read(buf, 0, size, 0);
-            return buf.toString('utf8');
+        // 1. Check ISOBMFF (MP4 / MOV / M4A / M4V) top-level box structure to skip huge mdat payloads
+        const topHdr = Buffer.alloc(16);
+        const topRead = await fh.read(topHdr, 0, Math.min(16, fileSize), 0);
+        const topTypes = new Set(['ftyp', 'moov', 'mdat', 'free', 'skip', 'wide', 'uuid', 'meta']);
+        if (topRead.bytesRead >= 8 && topTypes.has(topHdr.toString('latin1', 4, 8))) {
+            stateObj.isIso = true;
+            let offset = 0;
+            let boxCount = 0;
+
+            while (offset + 8 <= fileSize && boxCount < 256) {
+                boxCount++;
+                const toRead = Math.min(16, fileSize - offset);
+                const { bytesRead } = await fh.read(topHdr, 0, toRead, offset);
+                if (bytesRead < 8) break;
+
+                const size32 = topHdr.readUInt32BE(0);
+                const type = topHdr.toString('latin1', 4, 8);
+                if (!/^[\x20-\x7e\xa9]{4}$/.test(type)) break;
+
+                let headerSize = 8;
+                let boxSize = size32;
+                if (size32 === 1) {
+                    if (bytesRead < 16) break;
+                    headerSize = 16;
+                    boxSize = readUInt64BE(topHdr, 8);
+                } else if (size32 === 0) {
+                    boxSize = fileSize - offset;
+                }
+                if (boxSize < headerSize || offset + boxSize > fileSize) break;
+
+                const payloadStart = offset + headerSize;
+                const payloadEnd = offset + boxSize;
+                const payloadLen = payloadEnd - payloadStart;
+
+                if (type === 'uuid' || type === 'meta' || type === 'XMP_' || type === 'xmp ') {
+                    stateObj.boxes.push(type);
+                    await readBoxRangeAsync(fh, payloadStart, payloadLen, stateObj);
+                } else if (type === 'moov') {
+                    stateObj.boxes.push('moov');
+                    await walkIsoChildrenAsync(fh, payloadStart, payloadEnd, 1, 'moov', stateObj);
+                }
+
+                offset += boxSize;
+            }
         }
 
-        const headBuf = Buffer.alloc(HEAD_BYTES);
-        const tailBuf = Buffer.alloc(TAIL_BYTES);
-        await fh.read(headBuf, 0, HEAD_BYTES, 0);
-        await fh.read(tailBuf, 0, TAIL_BYTES, size - TAIL_BYTES);
-        return headBuf.toString('utf8') + "\n" + tailBuf.toString('utf8');
+        // Check if ISOBMFF box pass actually surfaced XMP/Adobe hints
+        const foundAnyHint = stateObj.chunks.some(c =>
+            c.includes('<x:xmpmeta') ||
+            c.includes('creatorAtom') ||
+            c.includes('CreatorTool') ||
+            c.includes('.prproj') ||
+            c.includes('Adobe Premiere') ||
+            c.includes('Adobe Media Encoder')
+        );
+
+        // 2. Fallback wide head+tail scan (for MXF/AVI/MKV/WAV/MP3/TS or unusual MP4 layout)
+        if (!foundAnyHint) {
+            stateObj.boxes.push('fallback-scan');
+            if (fileSize <= FALLBACK_HEAD_BYTES + FALLBACK_TAIL_BYTES) {
+                const buf = Buffer.alloc(fileSize);
+                await fh.read(buf, 0, fileSize, 0);
+                stateObj.bytesRead += fileSize;
+                stateObj.chunks.push(decodeMetadataBuffer(buf));
+            } else {
+                const headBuf = Buffer.alloc(FALLBACK_HEAD_BYTES);
+                const tailBuf = Buffer.alloc(FALLBACK_TAIL_BYTES);
+                await fh.read(headBuf, 0, FALLBACK_HEAD_BYTES, 0);
+                await fh.read(tailBuf, 0, FALLBACK_TAIL_BYTES, fileSize - FALLBACK_TAIL_BYTES);
+                stateObj.bytesRead += FALLBACK_HEAD_BYTES + FALLBACK_TAIL_BYTES;
+                stateObj.chunks.push(decodeMetadataBuffer(headBuf));
+                stateObj.chunks.push(decodeMetadataBuffer(tailBuf));
+            }
+        }
+
+        return stateObj;
     } catch (e) {
-        return "";
+        stateObj.error = e.message;
+        return stateObj;
     } finally {
         if (fh) {
             try { await fh.close(); } catch (e) {}
@@ -836,43 +1116,123 @@ async function readHeadAndTailTextAsync(fullPath) {
     }
 }
 
-async function isExportFromCurrentProjectAsync(filePath, projPath) {
-    if (!projPath) return false;
+function extractCreatorTool(text) {
+    const attrMatch = text.match(/xmp:CreatorTool\s*=\s*["']([^"']{1,120})["']/i);
+    if (attrMatch) return attrMatch[1];
+    const elemMatch = text.match(/<xmp:CreatorTool[^>]*>([^<]{1,120})<\/xmp:CreatorTool>/i);
+    if (elemMatch) return elemMatch[1];
+    const rawAdobeMatch = text.match(/Adobe (?:Premiere Pro|Premiere|Media Encoder)[^\x00<"'\\\r\n]{0,50}/i);
+    if (rawAdobeMatch) return rawAdobeMatch[0];
+    return "";
+}
+
+function extractPrprojSnippet(text) {
+    const m = text.match(/[^\s"'<>]{0,80}\.prproj/i);
+    return m ? m[0] : "";
+}
+
+async function evalExportMetadataAsync(filePath, projPath, watchRoot, seqNamesNorm) {
+    if (!projPath) return { skip: false, reason: 'no-project', detail: '' };
     const ext = path.extname(filePath).toLowerCase();
-    if (!XMP_CHECK_EXTENSIONS.has(ext)) return false;
+    if (!XMP_CHECK_EXTENSIONS.has(ext)) return { skip: false, reason: 'non-av', detail: '' };
 
-    const text = await readHeadAndTailTextAsync(filePath);
-    if (!text) return false;
-
-    if (!text.includes('creatorAtom') && !text.includes('ProjectPath') && !text.includes('.prproj')) {
-        return false;
+    const meta = await readDeepFileMetadataAsync(filePath);
+    if (meta.error) {
+        return { skip: false, reason: 'read-err', detail: meta.error };
     }
 
-    let searchZone = text;
-    const xmpStart = text.indexOf('<x:xmpmeta');
-    const xmpEnd = text.lastIndexOf('</x:xmpmeta>');
-    if (xmpStart !== -1 && xmpEnd > xmpStart) {
-        searchZone = text.substring(xmpStart, xmpEnd + 12);
+    const relevantZones = [];
+    let hasXmp = false;
+    let creatorTool = "";
+
+    for (const chunk of meta.chunks) {
+        if (!chunk) continue;
+        if (!creatorTool) creatorTool = extractCreatorTool(chunk);
+
+        if (chunk.includes('<x:xmpmeta')) {
+            hasXmp = true;
+            let pos = 0;
+            while (pos < chunk.length) {
+                const start = chunk.indexOf('<x:xmpmeta', pos);
+                if (start === -1) break;
+                const end = chunk.indexOf('</x:xmpmeta>', start);
+                if (end === -1) {
+                    relevantZones.push(chunk.slice(start));
+                    break;
+                }
+                relevantZones.push(chunk.slice(start, end + 12));
+                pos = end + 12;
+            }
+        } else if (
+            chunk.includes('creatorAtom') ||
+            chunk.includes('uncProjectPath') ||
+            chunk.includes('posixProjectPath') ||
+            chunk.includes('.prproj') ||
+            chunk.includes('CreatorTool')
+        ) {
+            relevantZones.push(chunk);
+        }
     }
 
-    const isAdobeProjectLink =
-        searchZone.includes('creatorAtom') ||
-        searchZone.includes('Adobe Premiere') ||
-        searchZone.includes('Adobe Media Encoder');
+    const combinedRaw = relevantZones.join("\n");
+    const cleanXmp = stripTagBlocks(combinedRaw, 'xmpMM:Pantry');
 
-    if (!isAdobeProjectLink) return false;
+    const hasCreatorAtom = /creatorAtom|uncProjectPath|posixProjectPath|aeProjectLinkFullPath/i.test(cleanXmp);
+    const hasPrprojLink = /\.prproj/i.test(cleanXmp);
 
-    const projBase = path.basename(projPath);
-    const projFileLower = projBase.toLowerCase();
-    const projFileEncoded = encodeURIComponent(projBase).toLowerCase();
-    const projFileSpacesEncoded = projFileLower.replace(/ /g, '%20');
+    const metaSummary =
+        `bytes=${meta.bytesRead},boxes=[${meta.boxes.slice(0, 8).join(',')}],` +
+        `hasXmp=${hasXmp},creatorTool="${creatorTool}"`;
 
-    const decoded = decodeXmlEntities(searchZone).toLowerCase();
-    return (
-        decoded.includes(projFileLower) ||
-        decoded.includes(projFileEncoded) ||
-        decoded.includes(projFileSpacesEncoded)
-    );
+    if (hasCreatorAtom || hasPrprojLink) {
+        const normClean = normalizeMetaStr(cleanXmp);
+        const normProjFile = normalizeMetaStr(path.basename(projPath));
+        const normProjDir = normalizeMetaStr(path.dirname(projPath));
+        const normRoot = watchRoot ? normalizeMetaStr(watchRoot) : "";
+        const isSafeRootMatch = normRoot.length >= 12 && normRoot.split('/').filter(Boolean).length >= 3;
+
+        if (normClean.includes(normProjFile)) {
+            return { skip: true, reason: 'xmp-project-file', detail: metaSummary };
+        }
+        if (normProjDir.length >= 10 && normClean.includes(normProjDir)) {
+            return { skip: true, reason: 'xmp-project-dir', detail: metaSummary };
+        }
+        if (isSafeRootMatch && hasPrprojLink && normClean.includes(normRoot)) {
+            return { skip: true, reason: 'xmp-watch-root', detail: metaSummary };
+        }
+
+        const otherProj = extractPrprojSnippet(decodeXmlEntities(safeDecodePercent(cleanXmp)));
+        return {
+            skip: false,
+            reason: 'other-project',
+            detail: `ref="${otherProj}" | ${metaSummary}`
+        };
+    }
+
+    // Fallback when Include Project Link is disabled in export preset, but CreatorTool is Adobe Premiere / AME
+    const isAdobeCreator = /adobe premiere|adobe media encoder/i.test(creatorTool);
+    if (isAdobeCreator) {
+        const normFileBase = normalizeMetaStr(path.parse(filePath).name);
+        const normProjNoExt = normalizeMetaStr(path.parse(projPath).name);
+
+        if (normProjNoExt.length >= 8 && normFileBase.includes(normProjNoExt)) {
+            return { skip: true, reason: 'adobe-creator+proj-name', detail: metaSummary };
+        }
+        if (Array.isArray(seqNamesNorm)) {
+            for (const seqNorm of seqNamesNorm) {
+                if (seqNorm.length >= 8 && normFileBase.includes(seqNorm)) {
+                    return { skip: true, reason: 'adobe-creator+seq-name', detail: `seq="${seqNorm}" | ${metaSummary}` };
+                }
+            }
+        }
+        return { skip: false, reason: 'adobe-no-link', detail: metaSummary };
+    }
+
+    return {
+        skip: false,
+        reason: hasXmp ? 'no-adobe-meta' : 'no-xmp',
+        detail: metaSummary
+    };
 }
 
 async function isFileUnlockedAsync(fullPath) {
@@ -898,6 +1258,24 @@ async function isTempExportArtifactAsync(fullPath) {
     const siblingExts = ['.m4v', '.tmp', '.mp4', '.mov'];
     const now = Date.now();
 
+    // Catch Premiere/AME temp muxing audio files ending in a UUID (e.g. "export71447620-7b11-40bb-84a4-589e2c43f8b7.aac")
+    if (TEMP_UUID_AUDIO_RE.test(base)) {
+        try {
+            const st = await fsp.stat(fullPath);
+            if (now - st.mtimeMs < 10 * 60 * 1000) return true;
+        } catch (e) {
+            return true;
+        }
+        const strippedBase = base.replace(TEMP_UUID_AUDIO_RE, '').replace(/[-_\s]+$/, '');
+        if (strippedBase) {
+            for (const sExt of siblingExts) {
+                if (await pathExistsAsync(path.join(dir, strippedBase + sExt))) {
+                    return true;
+                }
+            }
+        }
+    }
+
     for (const sExt of siblingExts) {
         const siblingPath = path.join(dir, base + sExt);
         if (await pathExistsAsync(siblingPath)) {
@@ -917,10 +1295,6 @@ async function isTempExportArtifactAsync(fullPath) {
 // ==========================================
 // Async File & Path Helpers
 // ==========================================
-function normalizeForCompare(p) {
-    return path.resolve(p).replace(/[\\\/]+$/, '').toLowerCase();
-}
-
 async function isPathInsideDirAsync(filePath, parentDir, parentRealPath) {
     const normFile = normalizeForCompare(filePath);
     const normParent = normalizeForCompare(parentDir);
@@ -1062,12 +1436,16 @@ async function runSync() {
     const tStart = Date.now();
     let nextDelay = BASE_SCAN_INTERVAL_MS;
     let jsxItemsMs = 0;
+    let extMs = 0;
     let diskScanMs = 0;
+    let missMs = 0;
+    let xmpMs = 0;
     let statsMovedExisting = 0;
     let statsRelinked = 0;
     let statsImported = 0;
     let statsExternal = 0;
     let statsSkippedExport = 0;
+    let statsSkippedStyleDup = 0;
     let diskFileCount = 0;
 
     try {
@@ -1110,6 +1488,23 @@ async function runSync() {
             return;
         }
 
+        // Refuse to auto-scan system/home/Desktop/drive root folders
+        if (isDangerousWatchRoot(targetRoot)) {
+            currentRoot = "";
+            if (rootPathEl) {
+                rootPathEl.classList.add('warning');
+                rootPathEl.textContent = `Safety stop: "${path.basename(targetRoot) || targetRoot}" is too broad. Use Custom or move project into its own folder.`;
+            }
+            if (warnedUnsafeRoot !== targetRoot) {
+                warnedUnsafeRoot = targetRoot;
+                log(`Safety stop: refusing to watch "${targetRoot}". Change Watch Mode.`, 'WARN');
+            }
+            isSyncing = false;
+            scheduleNextSync(SLOW_SCAN_INTERVAL_MS);
+            return;
+        }
+        warnedUnsafeRoot = "";
+
         if (rootPathEl) rootPathEl.classList.remove('warning');
 
         if (targetRoot !== currentRoot) {
@@ -1130,8 +1525,11 @@ async function runSync() {
         let didModifyProject = false;
         let hasMorePendingWork = false;
 
+        // 1. Fetch existing items + item names (for .prtextstyle) + sequence names (for XMP fallback)
         const tJsx0 = Date.now();
         const itemsRaw = await evalJSX('daFelix_getProjectItems()');
+        const namesRaw = await evalJSX('daFelix_getAllItemNames()');
+        const seqsRaw = await evalJSX('daFelix_getSequenceNames()');
         jsxItemsMs = Date.now() - tJsx0;
 
         if (jsxItemsMs > 400) {
@@ -1141,7 +1539,8 @@ async function runSync() {
         if (itemsRaw === "EvalScript error.") {
             if (!loggedJsxError) {
                 loggedJsxError = true;
-                log("JSX error: jsx/host.jsx is outdated. Restart Premiere.", 'ERROR');
+                log("JSX error: jsx/host.jsx is outdated. Reloading...", 'ERROR');
+                await ensureHostJsxLoaded();
             }
             isSyncing = false;
             scheduleNextSync(BASE_SCAN_INTERVAL_MS);
@@ -1159,6 +1558,30 @@ async function runSync() {
             })
             : [];
 
+        const existingItemNames = new Set();
+        if (namesRaw && namesRaw !== "EvalScript error.") {
+            for (const encName of namesRaw.split('|||')) {
+                if (!encName) continue;
+                try {
+                    const decoded = decodeURIComponent(encName).trim().normalize('NFC').toLowerCase();
+                    if (decoded) existingItemNames.add(decoded);
+                } catch (e) {}
+            }
+        }
+
+        const seqNamesNorm = [];
+        if (seqsRaw && seqsRaw !== "EvalScript error.") {
+            for (const encSeq of seqsRaw.split('|||')) {
+                if (!encSeq) continue;
+                try {
+                    const decoded = normalizeMetaStr(decodeURIComponent(encSeq));
+                    if (decoded) seqNamesNorm.push(decoded);
+                } catch (e) {}
+            }
+        }
+
+        // 2. Auto-collect external media into EXTERNAL/<GroupName> (with timing diagnostics)
+        const tExt0 = Date.now();
         if (AUTO_COLLECT_EXTERNAL && projectItems.length > 0 && !isPaused) {
             const externalBaseDir = path.join(currentRoot, EXTERNAL_FOLDER_NAME);
 
@@ -1175,6 +1598,7 @@ async function runSync() {
                 if (path.extname(item.mediaPath).toLowerCase() === '.prproj') continue;
 
                 if (!(await isPathInsideDirAsync(item.mediaPath, currentRoot, currentRootRealPath))) {
+                    const tItem0 = Date.now();
                     try {
                         let srcStat;
                         try {
@@ -1208,6 +1632,11 @@ async function runSync() {
                             `daFelix_relinkAndMove("${encOld}", "${encNew}", "${encMasterBin}", "${encExtBin}", ${SYNC_BIN_COLOR_INDEX})`
                         );
 
+                        const itemElapsed = Date.now() - tItem0;
+                        if (itemElapsed > 2000) {
+                            writeDebugLog('WARN', `Slow external collect (${itemElapsed}ms): ${item.mediaPath}`);
+                        }
+
                         if (res === "MOVED") {
                             item.mediaPath = destPath;
                             item.binPath = `${masterBinName}/${EXTERNAL_FOLDER_NAME}/${groupName}`;
@@ -1226,18 +1655,31 @@ async function runSync() {
                 }
             }
         }
+        extMs = Date.now() - tExt0;
 
+        // 3. Async disk scan
         const tScan0 = Date.now();
         const { files: diskFiles, hitLimit } = await scanDiskFilesAsync(currentRoot);
         diskScanMs = Date.now() - tScan0;
         diskFileCount = diskFiles.length;
 
-        if (hitLimit && warnedScanLimitForRoot !== currentRoot) {
-            warnedScanLimitForRoot = currentRoot;
-            log(`Safety limit: >${MAX_SCAN_FILES} files in folder. Check Watch Mode!`, 'WARN');
+        // True safety brake: abort importing/moving when folder exceeds MAX_SCAN_FILES
+        if (hitLimit) {
+            if (rootPathEl) {
+                rootPathEl.classList.add('warning');
+                rootPathEl.textContent = `Paused: >${MAX_SCAN_FILES} files in folder — check Watch Mode!`;
+            }
+            if (warnedScanLimitForRoot !== currentRoot) {
+                warnedScanLimitForRoot = currentRoot;
+                log(`Safety stop: >${MAX_SCAN_FILES} files in folder. Import halted — check Watch Mode!`, 'WARN');
+            }
+            isSyncing = false;
+            scheduleNextSync(SLOW_SCAN_INTERVAL_MS);
+            return;
         }
 
         if (diskFiles.length > 0 && !isPaused) {
+            const tMiss0 = Date.now();
             const existingByPath = new Map();
             const missingByName = new Map();
 
@@ -1257,6 +1699,7 @@ async function runSync() {
                     });
                 }
             }
+            missMs = Date.now() - tMiss0;
 
             const existingMovesQueue = [];
             const newImportsByDir = new Map();
@@ -1264,7 +1707,19 @@ async function runSync() {
             for (const f of diskFiles) {
                 if (isPaused) break;
                 const norm = normalizeForCompare(f.fullPath);
+                const extLower = path.extname(f.fullPath).toLowerCase();
                 recordFileSize(norm, f.size);
+
+                // Match .prtextstyle by item name (since Premiere reports empty getMediaPath() for them)
+                if (extLower === '.prtextstyle') {
+                    const parsedStyle = path.parse(f.fullPath);
+                    const nameWithExt = parsedStyle.base.trim().normalize('NFC').toLowerCase();
+                    const nameNoExt = parsedStyle.name.trim().normalize('NFC').toLowerCase();
+                    if (existingItemNames.has(nameWithExt) || existingItemNames.has(nameNoExt)) {
+                        statsSkippedStyleDup++;
+                        continue;
+                    }
+                }
 
                 const expectedBinPath = buildExpectedBinPath(masterBinName, f.relDir);
                 const existingItem = existingByPath.get(norm);
@@ -1293,10 +1748,20 @@ async function runSync() {
                 pendingSizes.delete(norm);
                 attemptedPaths.add(norm);
 
-                if (await isExportFromCurrentProjectAsync(f.fullPath, currentProjectPath)) {
-                    statsSkippedExport++;
-                    log(`Skipped own export: ${path.basename(f.fullPath)}`);
-                    continue;
+                // Deep metadata check for video/audio exports (still frames stay imported)
+                if (XMP_CHECK_EXTENSIONS.has(extLower)) {
+                    const tXmp0 = Date.now();
+                    const xmpRes = await evalExportMetadataAsync(f.fullPath, currentProjectPath, currentRoot, seqNamesNorm);
+                    xmpMs += Date.now() - tXmp0;
+
+                    if (xmpRes.skip) {
+                        statsSkippedExport++;
+                        log(`Skipped own export: ${path.basename(f.fullPath)}`);
+                        writeDebugLog('XMP', `Skipped "${path.basename(f.fullPath)}" reason=${xmpRes.reason} | ${xmpRes.detail}`);
+                        continue;
+                    } else {
+                        writeDebugLog('XMP', `Allow import "${path.basename(f.fullPath)}" reason=${xmpRes.reason} | ${xmpRes.detail}`);
+                    }
                 }
 
                 const baseName = path.basename(f.fullPath).toLowerCase();
@@ -1397,9 +1862,9 @@ async function runSync() {
             hasLoggedFirstSyncForRoot = true;
             writeDebugLog(
                 'PERF',
-                `Sync ${totalMs}ms (jsxItems=${jsxItemsMs}ms, diskScan=${diskScanMs}ms, diskFiles=${diskFileCount}, ` +
-                `projItems=${projectItems.length}, orgMoved=${statsMovedExisting}, relinked=${statsRelinked}, ` +
-                `imported=${statsImported}, external=${statsExternal}, skippedExport=${statsSkippedExport})`
+                `Sync ${totalMs}ms (jsx=${jsxItemsMs}ms, extMs=${extMs}ms, scan=${diskScanMs}ms, miss=${missMs}ms, xmp=${xmpMs}ms, ` +
+                `diskFiles=${diskFileCount}, projItems=${projectItems.length}, orgMoved=${statsMovedExisting}, relinked=${statsRelinked}, ` +
+                `imported=${statsImported}, external=${statsExternal}, skippedExport=${statsSkippedExport}, styleMatch=${statsSkippedStyleDup})`
             );
         }
 
@@ -1509,6 +1974,7 @@ if (syncBtn) {
             failedExternalPaths.clear();
             pendingSizes.clear();
             warnedScanLimitForRoot = "";
+            warnedUnsafeRoot = "";
             silentUpdateFailedVer = "";
             log("Force rescanning & checking for updates...");
             checkRemoteFeed(true);
