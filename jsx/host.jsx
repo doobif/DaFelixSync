@@ -1,4 +1,4 @@
-// DAFELIX_FILE_VERSION: 1.4.6
+// DAFELIX_FILE_VERSION: 1.4.7
 // ExtendScript (ES3) side of DaFelix Sync.
 // Every function that reads or changes the project gets the path of the project
 // it was meant for, and returns "WRONG_PROJECT" if another one is active now.
@@ -303,3 +303,27 @@ function daFelix_importFilesBatch(encProjPath, encodedPathsJoined, encMasterBinN
     var ok = app.project.importFiles(filePaths, true, targetBin, false);
     return ok === false ? "FAIL" : String(filePaths.length);
 }
+
+// ------------------------------------------
+// Publish everything globally. When the panel reloads this file after an update, it may run
+// inside a local scope; without this, Premiere keeps the previous version until a restart.
+// ------------------------------------------
+$.global.daFelix_getProjectPath = daFelix_getProjectPath;
+$.global.daFelix_isProject = daFelix_isProject;
+$.global.daFelix_selectFolder = daFelix_selectFolder;
+$.global.daFelix_normPath = daFelix_normPath;
+$.global.daFelix_isSequence = daFelix_isSequence;
+$.global.daFelix_walk = daFelix_walk;
+$.global.daFelix_rootNode = daFelix_rootNode;
+$.global.daFelix_buildItemMap = daFelix_buildItemMap;
+$.global.daFelix_getSnapshot = daFelix_getSnapshot;
+$.global.daFelix_findOrCreateBin = daFelix_findOrCreateBin;
+$.global.daFelix_getTargetBin = daFelix_getTargetBin;
+$.global.daFelix_binPathOf = daFelix_binPathOf;
+$.global.daFelix_pickPrimary = daFelix_pickPrimary;
+$.global.daFelix_removeEmptied = daFelix_removeEmptied;
+$.global.daFelix_moveItemsBatch = daFelix_moveItemsBatch;
+$.global.daFelix_relinkAndMove = daFelix_relinkAndMove;
+$.global.daFelix_importFilesBatch = daFelix_importFilesBatch;
+// Last line: says that the whole file was loaded
+$.global.DAFELIX_HOST_VERSION = "1.4.7";
