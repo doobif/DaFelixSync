@@ -10,7 +10,7 @@ const { execFile } = require('child_process');
 // ==========================================
 // Constants & GitHub Feed URL
 // ==========================================
-const PLUGIN_VERSION = "1.4.6";
+const PLUGIN_VERSION = "1.4.7";
 const REMOTE_FEED_URL = "https://raw.githubusercontent.com/doobif/DaFelixSync/refs/heads/main/feed.json";
 
 const BASE_SCAN_INTERVAL_MS = 4000;
@@ -251,18 +251,28 @@ async function callHost(projPath, fnName, ...args) {
     return res;
 }
 
+// Loads host.jsx and checks that Premiere really runs this version of it.
+// Returns "OK", "CRASHED" (the file itself fails) or "UNKNOWN" (no clear answer).
 async function ensureHostJsxLoaded() {
     try {
-        const jsxPath = path.join(__dirname, 'jsx', 'host.jsx').replace(/\\/g, '/');
-        const encJsx = encodeURIComponent(jsxPath);
-        const res = await evalJSX(
-            `(function(){ try { $.evalFile(new File(decodeURIComponent("${encJsx}"))); return "OK"; } catch(e) { return "ERR:" + e; } })()`
+        const encJsx = encodeURIComponent(path.join(__dirname, 'jsx', 'host.jsx').replace(/\\/g, '/'));
+        // Top level on purpose: inside a function the definitions would stay local to it
+        const loadRes = await evalJSX(`$.evalFile(new File(decodeURIComponent("${encJsx}")))`);
+        const running = await evalJSX(
+            `(typeof DAFELIX_HOST_VERSION === "undefined") ? "none" : String(DAFELIX_HOST_VERSION)`
         );
-        writeDebugLog('INFO', `host.jsx load check: ${res}`);
-        return res;
+        if (running === PLUGIN_VERSION) {
+            writeDebugLog('INFO', `host.jsx load check: OK (v${running})`);
+            return "OK";
+        }
+        const premiereAnswers = (await evalJSX('String(1 + 1)')) === "2";
+        writeDebugLog('ERROR', `host.jsx load check: running "${running}" instead of v${PLUGIN_VERSION}, load result "${loadRes}"`);
+        if (premiereAnswers && loadRes === "EvalScript error.") return "CRASHED";
+        if (premiereAnswers) log("Close and reopen Premiere once to finish the update.", 'WARN');
+        return "UNKNOWN";
     } catch (e) {
         writeDebugLog('ERROR', `host.jsx load exception: ${e.message}`);
-        return "";
+        return "UNKNOWN";
     }
 }
 
@@ -2381,8 +2391,8 @@ if (syncBtn) {
 
     const hostRes = await ensureHostJsxLoaded();
     if (boot) {
-        if (typeof hostRes === 'string' && hostRes.startsWith('ERR')) {
-            if (boot.fail(`host.jsx: ${hostRes}`)) return;
+        if (hostRes === "CRASHED") {
+            if (boot.fail('host.jsx does not load')) return;
         } else if (hostRes === "OK") {
             boot.confirm();
         }
