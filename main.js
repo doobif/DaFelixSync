@@ -10,14 +10,15 @@ const { execFile } = require('child_process');
 // ==========================================
 // Constants & GitHub Feed URL
 // ==========================================
-const PLUGIN_VERSION = "1.4.5";
+const PLUGIN_VERSION = "1.4.6";
 const REMOTE_FEED_URL = "https://raw.githubusercontent.com/doobif/DaFelixSync/refs/heads/main/feed.json";
 
 const BASE_SCAN_INTERVAL_MS = 4000;
 const SLOW_SCAN_INTERVAL_MS = 8000;
 const BATCH_CONTINUE_DELAY_MS = 900;
-const FEED_POLL_INTERVAL_MS = 30 * 60 * 1000;        // Poll notices every 30 min
-const AUTO_UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000; // Check plugin updates once per day
+const FEED_POLL_INTERVAL_MS = 5 * 60 * 1000;   // Notices and plugin updates, one small file
+const FEED_BACKOFF_MS = 30 * 60 * 1000;        // If GitHub says we ask too often
+const UPDATE_IDLE_WAIT_MS = 10 * 60 * 1000;    // How long an update waits for a running sync
 
 const SYNC_BIN_COLOR_INDEX = 9;
 const EXTERNAL_FOLDER_NAME = "EXTERNAL";
@@ -30,6 +31,15 @@ const MAX_MOVES_PER_TICK = 40;
 const IMPORT_BATCH_SIZE = 12;
 const MAX_EXTERNAL_PER_TICK = 5;
 const MAX_DEBUG_LOG_BYTES = 512 * 1024;
+const MAX_UI_LOG_LINES = 200;
+const SLOW_SYNC_LOG_MS = 1500;
+const MAX_RELINK_ATTEMPTS = 3;
+
+// Comparing two files that share a name and a size
+const COMPARE_FULL_BYTES = 32 * 1024 * 1024;
+const COMPARE_SAMPLES = 32;
+const COMPARE_SAMPLE_BYTES = 256 * 1024;
+const TEMP_COPY_PREFIX = '.dafelix_tmp_';
 
 // Deep metadata reading limits
 const META_MAX_SINGLE_BOX = 16 * 1024 * 1024;
@@ -42,7 +52,8 @@ const DEFAULT_MODE_KEY = "dafelix_default_mode_v2";
 const COMPACT_MODE_KEY = "dafelix_compact_v1";
 const KNOWN_SIZES_KEY = "dafelix_known_sizes_v1";
 const NOTICE_STATE_KEY = "dafelix_notice_state_v1";
-const LAST_AUTO_UPDATE_KEY = "dafelix_last_auto_update_check_v1";
+const STYLE_IMPORTS_KEY = "dafelix_style_imports_v1";
+const PAUSED_SESSION_KEY = "dafelix_paused_v1"; // sessionStorage: survives a panel reload, not a restart
 const JUST_UPDATED_KEY = "dafelix_just_updated_v1";
 
 const IGNORED_FOLDERS_LOWER = new Set([
@@ -87,13 +98,21 @@ let noticeTransitionTimer = null;
 let currentProjectPath = "";
 let currentRoot = "";
 let currentRootRealPath = "";
+let sessionProjectPath = "";
 let attemptedPaths = new Set();
 let failedExternalPaths = new Set();
+let relinkAttempts = new Map();
 let pendingSizes = new Map();
 let knownFileSizes = loadKnownSizes();
 let latestRemoteFeed = null;
 let currentNoticeId = "";
 let silentUpdateFailedVer = "";
+let updateInProgress = false;
+let isDialogOpen = false;
+let isCheckingFeed = false;
+let feedBackoffUntil = 0;
+let lastFeedProblem = "";
+let lastUpdateProblem = "";
 let loggedJsxError = false;
 let warnedScanLimitForRoot = "";
 let warnedUnsafeRoot = "";
@@ -150,9 +169,12 @@ async function trimDebugLogIfNeeded() {
     } catch (e) {}
 }
 
+let debugLogFlushCount = 0;
 async function flushDebugLog() {
     if (debugLogFlushing || debugLogQueue.length === 0) return;
     debugLogFlushing = true;
+    debugLogFlushCount++;
+    if (debugLogFlushCount % 200 === 0) await trimDebugLogIfNeeded();
 
     while (debugLogQueue.length > 0) {
         const batch = debugLogQueue.splice(0, debugLogQueue.length).join('');
@@ -183,8 +205,13 @@ function writeDebugLog(level, msg) {
 
 function logUiOnly(msg) {
     const time = new Date().toLocaleTimeString('he-IL', { hour12: false });
-    if (logEl) {
-        logEl.innerHTML = `[${time}] ${msg}<br>` + logEl.innerHTML;
+    if (!logEl) return;
+    // textContent, not innerHTML: file names must never be read as HTML
+    const line = document.createElement('div');
+    line.textContent = `[${time}] ${msg}`;
+    logEl.insertBefore(line, logEl.firstChild);
+    while (logEl.childNodes.length > MAX_UI_LOG_LINES) {
+        logEl.removeChild(logEl.lastChild);
     }
 }
 
@@ -211,6 +238,19 @@ function evalJSX(script) {
     });
 }
 
+// Thrown when the editor switched to another project while a sync was running
+class ProjectChangedError extends Error {}
+
+// Calls a host.jsx function that only acts if projPath is still the active project
+async function callHost(projPath, fnName, ...args) {
+    const encoded = [projPath, ...args].map((a) =>
+        typeof a === 'number' ? String(a) : `"${encodeURIComponent(a)}"`
+    );
+    const res = await evalJSX(`${fnName}(${encoded.join(', ')})`);
+    if (res === "WRONG_PROJECT") throw new ProjectChangedError("Active project changed");
+    return res;
+}
+
 async function ensureHostJsxLoaded() {
     try {
         const jsxPath = path.join(__dirname, 'jsx', 'host.jsx').replace(/\\/g, '/');
@@ -219,8 +259,10 @@ async function ensureHostJsxLoaded() {
             `(function(){ try { $.evalFile(new File(decodeURIComponent("${encJsx}"))); return "OK"; } catch(e) { return "ERR:" + e; } })()`
         );
         writeDebugLog('INFO', `host.jsx load check: ${res}`);
+        return res;
     } catch (e) {
         writeDebugLog('ERROR', `host.jsx load exception: ${e.message}`);
+        return "";
     }
 }
 
@@ -489,9 +531,31 @@ function fetchBufferUrl(url, redirectsLeft = 4) {
     });
 }
 
+// GitHub can serve a mix of old and new files for a few minutes after a release.
+// Every file that states its version must state the one we are installing.
+function findStaleFile(downloaded, version) {
+    for (const item of downloaded) {
+        const lower = item.relFile.toLowerCase();
+        const text = item.buf.toString('utf8');
+        let m;
+        if (lower === 'main.js') {
+            m = text.match(/const PLUGIN_VERSION = "([^"]+)"/);
+        } else if (lower === 'csxs/manifest.xml') {
+            m = text.match(/ExtensionBundleVersion="([^"]+)"/);
+        } else {
+            m = text.match(/DAFELIX_FILE_VERSION:\s*([0-9.]+)/);
+        }
+        if (m && m[1] !== version) return `${item.relFile} is still v${m[1]}`;
+    }
+    return null;
+}
+
 function validateDownloadedFiles(downloaded) {
     for (const item of downloaded) {
         const lower = item.relFile.toLowerCase();
+        if (path.isAbsolute(item.relFile) || item.relFile.split(/[\\\/]/).includes('..')) {
+            return `Unsafe file path in feed: ${item.relFile}`;
+        }
         const text = item.buf.toString('utf8');
 
         if (lower === 'main.js') {
@@ -507,9 +571,17 @@ function validateDownloadedFiles(downloaded) {
             if (!text.toLowerCase().includes('</html>')) {
                 return "Downloaded index.html looks incomplete.";
             }
+            if (!text.includes('dafelix-boot')) {
+                return "Downloaded index.html has no rollback loader.";
+            }
         } else if (lower.endsWith('host.jsx')) {
             if (!text.includes('daFelix_getProjectPath')) {
                 return "Downloaded host.jsx looks incomplete.";
+            }
+            try {
+                new vm.Script(text, { filename: 'host.jsx' });
+            } catch (err) {
+                return `Syntax error in downloaded host.jsx: ${err.message}`;
             }
         }
     }
@@ -545,10 +617,84 @@ function runElevatedCopyMac(sourceFilesDir, destPluginDir) {
     });
 }
 
+const UPDATE_DIR = path.join(__dirname, '_update');
+const UPDATE_STATE_FILE = path.join(UPDATE_DIR, 'state.json');
+const UPDATE_BACKUP_DIR = path.join(UPDATE_DIR, 'backup');
+
+function readUpdateState() {
+    try {
+        return JSON.parse(fs.readFileSync(UPDATE_STATE_FILE, 'utf8')) || {};
+    } catch (e) {
+        return {};
+    }
+}
+
+function writeUpdateState(state) {
+    fs.mkdirSync(UPDATE_DIR, { recursive: true });
+    fs.writeFileSync(UPDATE_STATE_FILE + '.tmp', JSON.stringify(state, null, 2), 'utf8');
+    fs.renameSync(UPDATE_STATE_FILE + '.tmp', UPDATE_STATE_FILE);
+}
+
+// Keeps a copy of the running version, then swaps in the new files.
+// The loader in index.html puts the copy back if the new version does not start.
+// Returns false when the plugin folder is not writable.
+async function installWithBackup(downloaded, version) {
+    const prevState = readUpdateState();
+    const backedUp = [];
+    try {
+        for (const item of downloaded) {
+            const parts = item.relFile.split('/');
+            const livePath = path.join(__dirname, ...parts);
+            const backupPath = path.join(UPDATE_BACKUP_DIR, ...parts);
+            await fsp.mkdir(path.dirname(backupPath), { recursive: true });
+            await fsp.mkdir(path.dirname(livePath), { recursive: true });
+            await fsp.writeFile(livePath + '.new', item.buf);
+            if (await pathExistsAsync(livePath)) {
+                await fsp.copyFile(livePath, backupPath);
+                backedUp.push(item.relFile);
+            }
+        }
+        writeUpdateState({
+            status: 'pending',
+            from: PLUGIN_VERSION,
+            to: version,
+            attempts: 0,
+            files: backedUp,
+            badVersions: prevState.badVersions || []
+        });
+    } catch (e) {
+        writeDebugLog('WARN', `Update could not be prepared: ${e.message}`);
+        for (const item of downloaded) {
+            await fsp.unlink(path.join(__dirname, ...item.relFile.split('/')) + '.new').catch(() => {});
+        }
+        return false;
+    }
+
+    try {
+        for (const item of downloaded) {
+            const livePath = path.join(__dirname, ...item.relFile.split('/'));
+            await fsp.rename(livePath + '.new', livePath);
+        }
+    } catch (e) {
+        writeDebugLog('ERROR', `Update stopped half way, restoring v${PLUGIN_VERSION}: ${e.message}`);
+        for (const relFile of backedUp) {
+            const parts = relFile.split('/');
+            await fsp.copyFile(path.join(UPDATE_BACKUP_DIR, ...parts), path.join(__dirname, ...parts));
+        }
+        for (const item of downloaded) {
+            await fsp.unlink(path.join(__dirname, ...item.relFile.split('/')) + '.new').catch(() => {});
+        }
+        writeUpdateState({ status: 'ok', badVersions: prevState.badVersions || [] });
+        return false;
+    }
+    return true;
+}
+
 async function performUpdate({ silent = false } = {}) {
-    if (!latestRemoteFeed || isUpdating) return false;
-    isUpdating = true;
-    const wasPaused = isPaused;
+    if (!latestRemoteFeed || updateInProgress) return false;
+    updateInProgress = true;
+    let installed = false;
+    const version = String(latestRemoteFeed.latestVersion || "");
 
     if (!silent && updateNowBtn) {
         updateNowBtn.disabled = true;
@@ -563,7 +709,7 @@ async function performUpdate({ silent = false } = {}) {
 
         const downloaded = [];
         for (const relFile of fileList) {
-            const cleanRel = relFile.replace(/^\/+/, '');
+            const cleanRel = String(relFile).replace(/^\/+/, '');
             const { buf } = await fetchBufferUrl(baseRawUrl + cleanRel);
             if (!buf || buf.length === 0) {
                 throw new Error(`Failed downloading ${cleanRel}`);
@@ -571,69 +717,62 @@ async function performUpdate({ silent = false } = {}) {
             downloaded.push({ relFile: cleanRel, buf });
         }
 
-        const validationErr = validateDownloadedFiles(downloaded);
-        if (validationErr) {
-            throw new Error(validationErr);
+        const problem = findStaleFile(downloaded, version) || validateDownloadedFiles(downloaded);
+        if (problem) {
+            throw new Error(problem);
         }
 
+        // Block new syncs, and let the running one finish: never reload in the middle of a copy
+        isUpdating = true;
         let waitedMs = 0;
-        while (isSyncing && waitedMs < 15000) {
+        while (isSyncing || isDialogOpen) {
+            if (waitedMs >= UPDATE_IDLE_WAIT_MS) {
+                throw new Error("Sync is still busy, trying again later.");
+            }
             await sleep(250);
             waitedMs += 250;
         }
 
-        isPaused = true;
         if (!silent && updateNowBtn) {
             updateNowBtn.textContent = "Installing...";
         }
 
-        let directSuccess = true;
-        try {
-            for (const item of downloaded) {
-                const targetPath = path.join(__dirname, ...item.relFile.split('/'));
-                await fsp.mkdir(path.dirname(targetPath), { recursive: true });
-                await fsp.writeFile(targetPath, item.buf);
-            }
-        } catch (e) {
-            directSuccess = false;
-        }
-
-        if (!directSuccess) {
+        if (!(await installWithBackup(downloaded, version))) {
             if (silent) {
-                silentUpdateFailedVer = String(latestRemoteFeed.latestVersion || "");
+                silentUpdateFailedVer = version;
                 writeDebugLog('WARN', `Silent update blocked by folder permissions; falling back to manual update bar.`);
-                isPaused = wasPaused;
-                isUpdating = false;
                 return false;
             }
-
-            if (process.platform === 'win32' || process.platform === 'darwin') {
-                const tempFilesDir = path.join(os.tmpdir(), `dafelix_pkg_${Date.now()}`);
-                for (const item of downloaded) {
-                    const tmpTarget = path.join(tempFilesDir, ...item.relFile.split('/'));
-                    await fsp.mkdir(path.dirname(tmpTarget), { recursive: true });
-                    await fsp.writeFile(tmpTarget, item.buf);
-                }
-                const ok = process.platform === 'win32'
-                    ? await runElevatedCopyWindows(tempFilesDir, __dirname)
-                    : await runElevatedCopyMac(tempFilesDir, __dirname);
-                try { await fsp.rm(tempFilesDir, { recursive: true, force: true }); } catch (e) {}
-                if (!ok) throw new Error("Admin permission cancelled.");
-            } else {
+            if (process.platform !== 'win32' && process.platform !== 'darwin') {
                 throw new Error("Permission denied writing plugin files.");
             }
+            const tempFilesDir = path.join(os.tmpdir(), `dafelix_pkg_${Date.now()}`);
+            for (const item of downloaded) {
+                const tmpTarget = path.join(tempFilesDir, ...item.relFile.split('/'));
+                await fsp.mkdir(path.dirname(tmpTarget), { recursive: true });
+                await fsp.writeFile(tmpTarget, item.buf);
+            }
+            const ok = process.platform === 'win32'
+                ? await runElevatedCopyWindows(tempFilesDir, __dirname)
+                : await runElevatedCopyMac(tempFilesDir, __dirname);
+            try { await fsp.rm(tempFilesDir, { recursive: true, force: true }); } catch (e) {}
+            if (!ok) throw new Error("Admin permission cancelled.");
         }
 
         const modeTag = silent ? "auto" : "manual";
-        localStorage.setItem(JUST_UPDATED_KEY, JSON.stringify({
-            version: String(latestRemoteFeed.latestVersion || ""),
-            mode: modeTag
-        }));
-        writeDebugLog('INFO', `Installed update v${latestRemoteFeed.latestVersion} (${modeTag}). Reloading panel...`);
+        localStorage.setItem(JUST_UPDATED_KEY, JSON.stringify({ version, mode: modeTag }));
+        writeDebugLog('INFO', `Installed update v${version} (${modeTag}). Reloading panel...`);
+        await sleep(100);
+        installed = true;
         window.location.reload();
         return true;
     } catch (err) {
-        writeDebugLog('ERROR', `Update (${silent ? 'silent' : 'manual'}) aborted: ${err.message}`);
+        // The same problem comes back every few minutes, so log it once
+        const text = `v${version}: ${err.message}`;
+        if (!silent || text !== lastUpdateProblem) {
+            writeDebugLog('WARN', `Update (${silent ? 'silent' : 'manual'}) aborted: ${text}`);
+        }
+        lastUpdateProblem = text;
         if (!silent) {
             log(`Update failed: ${err.message}`, 'ERROR');
             if (updateNowBtn) {
@@ -641,9 +780,13 @@ async function performUpdate({ silent = false } = {}) {
                 updateNowBtn.textContent = "Retry";
             }
         }
-        isPaused = wasPaused;
-        isUpdating = false;
         return false;
+    } finally {
+        // After an install the panel is about to reload: start nothing new until then
+        if (!installed) {
+            isUpdating = false;
+            updateInProgress = false;
+        }
     }
 }
 
@@ -651,47 +794,57 @@ if (updateNowBtn) {
     updateNowBtn.addEventListener('click', () => performUpdate({ silent: false }));
 }
 
-async function checkRemoteFeed(forceUpdateCheck = false) {
+function reportFeedProblem(text, level) {
+    if (text === lastFeedProblem) return;
+    lastFeedProblem = text;
+    log(text, level);
+}
+
+async function checkRemoteFeed(force = false) {
     if (!REMOTE_FEED_URL || REMOTE_FEED_URL.includes("YOUR_USERNAME")) return;
+    if (isCheckingFeed || updateInProgress) return;
+    if (!force && Date.now() < feedBackoffUntil) return;
 
-    const { buf, status } = await fetchBufferUrl(REMOTE_FEED_URL);
-    if (!buf) {
-        if (status > 0) log(`Feed HTTP ${status} (check feed.json URL)`, 'WARN');
-        return;
-    }
-
-    let data;
+    isCheckingFeed = true;
     try {
-        data = JSON.parse(buf.toString('utf8'));
-    } catch (e) {
-        log("Feed error: feed.json has invalid JSON syntax.", 'ERROR');
-        return;
-    }
-    if (!data || typeof data !== 'object') return;
-    latestRemoteFeed = data;
-
-    renderActiveNoticeFromFeed();
-
-    const now = Date.now();
-    const lastCheck = parseInt(localStorage.getItem(LAST_AUTO_UPDATE_KEY) || "0", 10) || 0;
-    const isDueForDailyCheck = forceUpdateCheck || (now - lastCheck >= AUTO_UPDATE_INTERVAL_MS);
-
-    if (isNewerVersion(data.latestVersion, PLUGIN_VERSION)) {
-        if (isDueForDailyCheck && silentUpdateFailedVer !== String(data.latestVersion)) {
-            localStorage.setItem(LAST_AUTO_UPDATE_KEY, String(now));
-            const autoOk = await performUpdate({ silent: true });
-            if (autoOk) return;
+        const { buf, status } = await fetchBufferUrl(REMOTE_FEED_URL);
+        if (!buf) {
+            if (status === 429 || status === 403) feedBackoffUntil = Date.now() + FEED_BACKOFF_MS;
+            if (status > 0) reportFeedProblem(`Feed HTTP ${status} (check feed.json URL)`, 'WARN');
+            return;
         }
 
-        if (silentUpdateFailedVer === String(data.latestVersion) && updateBarEl && updateLabelEl) {
-            updateLabelEl.textContent = `Update available: v${data.latestVersion}`;
+        let data;
+        try {
+            data = JSON.parse(buf.toString('utf8'));
+        } catch (e) {
+            reportFeedProblem("Feed error: feed.json has invalid JSON syntax.", 'ERROR');
+            return;
+        }
+        if (!data || typeof data !== 'object') return;
+        lastFeedProblem = "";
+        latestRemoteFeed = data;
+        renderActiveNoticeFromFeed();
+
+        const remoteVersion = String(data.latestVersion || "");
+        if (!isNewerVersion(remoteVersion, PLUGIN_VERSION)) {
+            if (updateBarEl) updateBarEl.classList.remove('visible');
+            return;
+        }
+
+        // A version that failed to start here is skipped until a newer one is released
+        const knownBad = (readUpdateState().badVersions || []).includes(remoteVersion);
+        if (knownBad && !force) return;
+
+        if (silentUpdateFailedVer !== remoteVersion) {
+            if (await performUpdate({ silent: true })) return;
+        }
+        if (silentUpdateFailedVer === remoteVersion && updateBarEl && updateLabelEl) {
+            updateLabelEl.textContent = `Update available: v${remoteVersion}`;
             updateBarEl.classList.add('visible');
         }
-    } else {
-        if (isDueForDailyCheck) {
-            localStorage.setItem(LAST_AUTO_UPDATE_KEY, String(now));
-        }
-        if (updateBarEl) updateBarEl.classList.remove('visible');
+    } finally {
+        isCheckingFeed = false;
     }
 }
 
@@ -801,7 +954,7 @@ async function pathExistsAsync(p) {
 }
 
 function normalizeForCompare(p) {
-    return path.resolve(p).replace(/[\\\/]+$/, '').toLowerCase();
+    return path.resolve(p).replace(/[\\\/]+$/, '').normalize('NFC').toLowerCase();
 }
 
 function isDangerousWatchRoot(dirPath) {
@@ -1131,6 +1284,38 @@ function extractPrprojSnippet(text) {
     return m ? m[0] : "";
 }
 
+// Metadata names this exact project file ("my a.prproj" is not "a.prproj")
+function mentionsProjectFile(normText, normProjFile) {
+    let idx = normText.indexOf(normProjFile);
+    while (idx !== -1) {
+        if (idx === 0 || /[\/"'<>=:\s\x00]/.test(normText[idx - 1])) {
+            const lineStart = Math.max(
+                normText.lastIndexOf('/', idx - 1), normText.lastIndexOf('"', idx - 1),
+                normText.lastIndexOf('>', idx - 1), normText.lastIndexOf('=', idx - 1),
+                normText.lastIndexOf("'", idx - 1), normText.lastIndexOf('\x00', idx - 1)
+            );
+            if (normText.slice(lineStart + 1, idx).trim() === "") return true;
+        }
+        idx = normText.indexOf(normProjFile, idx + 1);
+    }
+    return false;
+}
+
+// Metadata links to a .prproj stored under dir. An After Effects project (.aep) in the
+// same folder does not count: its renders are source material, not our own export.
+function mentionsProjectUnder(normText, normDir) {
+    const needle = normDir.replace(/\/+$/, '') + '/';
+    let idx = normText.indexOf(needle);
+    while (idx !== -1) {
+        const rest = normText.slice(idx, idx + 1024);
+        const stop = rest.search(/["<>\r\n\x00]/);
+        const linked = stop === -1 ? rest : rest.slice(0, stop);
+        if (/\.prproj\b/.test(linked)) return true;
+        idx = normText.indexOf(needle, idx + 1);
+    }
+    return false;
+}
+
 async function evalExportMetadataAsync(filePath, projPath, watchRoot, seqNamesNorm) {
     if (!projPath) return { skip: false, reason: 'no-project', detail: '' };
     const ext = path.extname(filePath).toLowerCase();
@@ -1191,13 +1376,13 @@ async function evalExportMetadataAsync(filePath, projPath, watchRoot, seqNamesNo
         const normRoot = watchRoot ? normalizeMetaStr(watchRoot) : "";
         const isSafeRootMatch = normRoot.length >= 12 && normRoot.split('/').filter(Boolean).length >= 3;
 
-        if (normClean.includes(normProjFile)) {
+        if (mentionsProjectFile(normClean, normProjFile)) {
             return { skip: true, reason: 'xmp-project-file', detail: metaSummary };
         }
-        if (normProjDir.length >= 10 && normClean.includes(normProjDir)) {
+        if (normProjDir.length >= 10 && mentionsProjectUnder(normClean, normProjDir)) {
             return { skip: true, reason: 'xmp-project-dir', detail: metaSummary };
         }
-        if (isSafeRootMatch && hasPrprojLink && normClean.includes(normRoot)) {
+        if (isSafeRootMatch && mentionsProjectUnder(normClean, normRoot)) {
             return { skip: true, reason: 'xmp-watch-root', detail: metaSummary };
         }
 
@@ -1336,22 +1521,91 @@ function getExternalGroupName(mediaPath) {
     return sanitized || "Misc";
 }
 
-async function getUniqueDestPathAsync(targetDir, fileName, srcSize) {
-    const parsed = path.parse(fileName);
-    let candidate = path.join(targetDir, fileName);
+async function readFullyAsync(fh, buf, length, position) {
+    let done = 0;
+    while (done < length) {
+        const { bytesRead } = await fh.read(buf, done, length - done, position + done);
+        if (bytesRead === 0) break;
+        done += bytesRead;
+    }
+    return done;
+}
+
+// Same size is not enough: two WAV files of equal length have equal size.
+// Small files are compared completely, large ones at 32 points along the file.
+async function haveSameContentAsync(pathA, pathB, size) {
+    let a, b;
+    try {
+        a = await fsp.open(pathA, 'r');
+        b = await fsp.open(pathB, 'r');
+        const chunk = COMPARE_SAMPLE_BYTES;
+        const bufA = Buffer.alloc(chunk);
+        const bufB = Buffer.alloc(chunk);
+        const offsets = [];
+        if (size <= COMPARE_FULL_BYTES) {
+            for (let o = 0; o < size; o += chunk) offsets.push(o);
+        } else {
+            for (let i = 0; i < COMPARE_SAMPLES; i++) {
+                offsets.push(Math.floor((size - chunk) * i / (COMPARE_SAMPLES - 1)));
+            }
+        }
+        for (const o of offsets) {
+            const len = Math.min(chunk, size - o);
+            const gotA = await readFullyAsync(a, bufA, len, o);
+            const gotB = await readFullyAsync(b, bufB, len, o);
+            if (gotA !== len || gotB !== len) return false;
+            if (!bufA.subarray(0, len).equals(bufB.subarray(0, len))) return false;
+        }
+        return true;
+    } finally {
+        if (a) await a.close().catch(() => {});
+        if (b) await b.close().catch(() => {});
+    }
+}
+
+async function getUniqueDestPathAsync(targetDir, srcPath, srcSize) {
+    const parsed = path.parse(path.basename(srcPath));
+    let candidate = path.join(targetDir, parsed.base);
     let counter = 1;
 
     while (await pathExistsAsync(candidate)) {
-        try {
-            const stat = await fsp.stat(candidate);
-            if (stat.size === srcSize) {
-                return { destPath: candidate, alreadyCopied: true };
-            }
-        } catch (e) {}
+        const stat = await fsp.stat(candidate);
+        if (stat.isFile() && stat.size === srcSize && await haveSameContentAsync(srcPath, candidate, srcSize)) {
+            return { destPath: candidate, alreadyCopied: true };
+        }
         candidate = path.join(targetDir, `${parsed.name}_${counter}${parsed.ext}`);
         counter++;
     }
     return { destPath: candidate, alreadyCopied: false };
+}
+
+// Copies under a hidden temporary name and renames at the end, so a copy that was
+// cut off never looks like a finished file.
+async function copyFileSafelyAsync(srcPath, destPath, srcStat) {
+    const dir = path.dirname(destPath);
+    for (const name of await fsp.readdir(dir)) {
+        if (!name.startsWith(TEMP_COPY_PREFIX)) continue;
+        const stale = path.join(dir, name);
+        const st = await fsp.stat(stale).catch(() => null);
+        if (st && Date.now() - st.ctimeMs > 24 * 60 * 60 * 1000) await fsp.unlink(stale).catch(() => {});
+    }
+
+    const tmpPath = path.join(dir, `${TEMP_COPY_PREFIX}${Date.now()}_${process.pid}`);
+    try {
+        await fsp.copyFile(srcPath, tmpPath, fs.constants.COPYFILE_EXCL);
+        const copied = await fsp.stat(tmpPath);
+        const srcNow = await fsp.stat(srcPath);
+        if (copied.size !== srcStat.size || srcNow.size !== srcStat.size) {
+            const err = new Error("The source file is still being written");
+            err.retryLater = true;
+            throw err;
+        }
+        await fsp.utimes(tmpPath, srcStat.atime, srcStat.mtime).catch(() => {});
+        await fsp.rename(tmpPath, destPath);
+    } catch (e) {
+        await fsp.unlink(tmpPath).catch(() => {});
+        throw e;
+    }
 }
 
 async function scanDiskFilesAsync(rootDir) {
@@ -1426,6 +1680,101 @@ function scheduleNextSync(delayMs = BASE_SCAN_INTERVAL_MS) {
     }, delayMs);
 }
 
+function resetSyncSession() {
+    attemptedPaths.clear();
+    failedExternalPaths.clear();
+    relinkAttempts.clear();
+    pendingSizes.clear();
+    warnedScanLimitForRoot = "";
+    hasLoggedFirstSyncForRoot = false;
+}
+
+// Forces the next sync to start from scratch
+function forgetCurrentRoot() {
+    currentRoot = "";
+    sessionProjectPath = "";
+}
+
+function parseSnapshot(raw) {
+    if (typeof raw !== 'string' || !raw.startsWith('OK@@@')) return null;
+    const [, itemsRaw = "", namesRaw = "", seqsRaw = ""] = raw.split('@@@');
+    const list = (s) => s.split('|||').filter(Boolean);
+    return {
+        items: list(itemsRaw).map((entry) => {
+            const parts = entry.split(':::');
+            return {
+                mediaPath: decodeURIComponent(parts[0]),
+                canRelink: parts[1] === '1',
+                binPath: decodeURIComponent(parts[2] || "")
+            };
+        }),
+        names: list(namesRaw).map(decodeURIComponent),
+        sequences: list(seqsRaw).map(decodeURIComponent)
+    };
+}
+
+// Relinks clips and confirms it from Premiere's own answer. Returns true only if it worked.
+async function relinkVerified(projPath, { oldPath, newPath, masterBin, relDir, preferredBin = "", moveAll }) {
+    const res = await callHost(
+        projPath, 'daFelix_relinkAndMove',
+        oldPath, newPath, masterBin, relDir, preferredBin, moveAll ? 1 : 0, SYNC_BIN_COLOR_INDEX
+    );
+    if (res === "MOVED") return true;
+    if (res !== "PENDING") return false;
+
+    // Premiere accepted the change but did not show the new path yet
+    await sleep(500);
+    const snap = parseSnapshot(await callHost(projPath, 'daFelix_getSnapshot'));
+    if (!snap) return false;
+    const normNew = normalizeForCompare(newPath);
+    const normOld = normalizeForCompare(oldPath);
+    const arrived = snap.items.find((it) => normalizeForCompare(it.mediaPath) === normNew);
+    if (!arrived || snap.items.some((it) => normalizeForCompare(it.mediaPath) === normOld)) return false;
+    const payload = `${encodeURIComponent(arrived.mediaPath)}:::${encodeURIComponent(relDir)}`;
+    await evalMoveBatch(projPath, payload, masterBin);
+    return true;
+}
+
+// The payload is already encoded, so it is passed as is
+async function evalMoveBatch(projPath, payload, masterBin) {
+    const res = await evalJSX(
+        `daFelix_moveItemsBatch("${encodeURIComponent(projPath)}", "${payload}", "${encodeURIComponent(masterBin)}", ${SYNC_BIN_COLOR_INDEX})`
+    );
+    if (res === "WRONG_PROJECT") throw new ProjectChangedError("Active project changed");
+    return parseInt(res, 10) || 0;
+}
+
+// Premiere does not expose caption styles like other clips, so we remember what we imported.
+function loadStyleImports() {
+    try {
+        return JSON.parse(localStorage.getItem(STYLE_IMPORTS_KEY) || "{}");
+    } catch (e) {
+        return {};
+    }
+}
+
+function saveStyleImports(map) {
+    const keys = Object.keys(map);
+    for (const k of keys.slice(0, Math.max(0, keys.length - 300))) delete map[k];
+    try { localStorage.setItem(STYLE_IMPORTS_KEY, JSON.stringify(map)); } catch (e) {}
+}
+
+function rememberStyleImports(projPath, files) {
+    const map = loadStyleImports();
+    const key = normalizeForCompare(projPath);
+    const entry = map[key] || {};
+    for (const f of files) entry[normalizeForCompare(f.fullPath)] = f.size;
+    delete map[key]; // re-add at the end, so the oldest projects are dropped first
+    map[key] = entry;
+    saveStyleImports(map);
+}
+
+function forgetStyleImports(projPath) {
+    const map = loadStyleImports();
+    delete map[normalizeForCompare(projPath)];
+    saveStyleImports(map);
+}
+
 async function runSync() {
     if (isPaused || isSyncing || isUpdating) {
         scheduleNextSync(BASE_SCAN_INTERVAL_MS);
@@ -1433,7 +1782,27 @@ async function runSync() {
     }
 
     isSyncing = true;
+    let nextDelay = BASE_SCAN_INTERVAL_MS;
+    try {
+        nextDelay = await syncOnce();
+    } catch (err) {
+        if (err instanceof ProjectChangedError) {
+            writeDebugLog('INFO', `Stopped: another project became active during the sync of ${sessionProjectPath}`);
+            forgetCurrentRoot();
+            nextDelay = BATCH_CONTINUE_DELAY_MS;
+        } else {
+            log(`Error: ${err.message}`, 'ERROR');
+        }
+    } finally {
+        isSyncing = false;
+    }
+    scheduleNextSync(nextDelay);
+}
+
+// One sync pass. Returns how long to wait before the next one.
+async function syncOnce() {
     const tStart = Date.now();
+    let waitMs = 0;
     let nextDelay = BASE_SCAN_INTERVAL_MS;
     let jsxItemsMs = 0;
     let extMs = 0;
@@ -1448,435 +1817,413 @@ async function runSync() {
     let statsSkippedStyleDup = 0;
     let diskFileCount = 0;
 
-    try {
-        const projPath = await evalJSX('daFelix_getProjectPath()');
+    // Premiere answers only when it is free, so this measures how busy it was
+    const projPath = await evalJSX('daFelix_getProjectPath()');
+    waitMs = Date.now() - tStart;
 
-        if (projPath === "EvalScript error." && !loggedJsxError) {
-            loggedJsxError = true;
-            log("JSX error: reloading host.jsx...", 'WARN');
-            await ensureHostJsxLoaded();
-        }
-
-        if (!projPath || projPath === 'undefined' || projPath === "EvalScript error." || !(await pathExistsAsync(projPath))) {
-            currentProjectPath = "";
-            currentRoot = "";
-            const defMode = getDefaultMode();
-            if (rootPathEl) {
-                rootPathEl.classList.remove('warning');
-                rootPathEl.textContent = "No saved Premiere project open.";
-            }
-            updateModeButtonsUI(defMode, defMode === 'custom');
-            isSyncing = false;
-            scheduleNextSync(BASE_SCAN_INTERVAL_MS);
-            return;
-        }
-
-        currentProjectPath = projPath;
-        const config = getProjectConfig(projPath);
-        const { folder: targetRoot, effectiveMode, needsFolder } = await resolveWatchFolderAsync(projPath, config);
-
-        updateModeButtonsUI(effectiveMode, needsFolder);
-
-        if (needsFolder) {
-            currentRoot = "";
-            if (rootPathEl) {
-                rootPathEl.classList.add('warning');
-                rootPathEl.textContent = "Custom mode: click Custom to select a watch folder";
-            }
-            isSyncing = false;
-            scheduleNextSync(BASE_SCAN_INTERVAL_MS);
-            return;
-        }
-
-        // Refuse to auto-scan system/home/Desktop/drive root folders
-        if (isDangerousWatchRoot(targetRoot)) {
-            currentRoot = "";
-            if (rootPathEl) {
-                rootPathEl.classList.add('warning');
-                rootPathEl.textContent = `Safety stop: "${path.basename(targetRoot) || targetRoot}" is too broad. Use Custom or move project into its own folder.`;
-            }
-            if (warnedUnsafeRoot !== targetRoot) {
-                warnedUnsafeRoot = targetRoot;
-                log(`Safety stop: refusing to watch "${targetRoot}". Change Watch Mode.`, 'WARN');
-            }
-            isSyncing = false;
-            scheduleNextSync(SLOW_SCAN_INTERVAL_MS);
-            return;
-        }
-        warnedUnsafeRoot = "";
-
-        if (rootPathEl) rootPathEl.classList.remove('warning');
-
-        if (targetRoot !== currentRoot) {
-            currentRoot = targetRoot;
-            currentRootRealPath = await fsp.realpath(currentRoot).catch(() => currentRoot);
-            attemptedPaths.clear();
-            failedExternalPaths.clear();
-            pendingSizes.clear();
-            warnedScanLimitForRoot = "";
-            hasLoggedFirstSyncForRoot = false;
-            if (rootPathEl) rootPathEl.textContent = currentRoot;
-            log(`Watching (${effectiveMode}): ${path.basename(currentRoot)}`);
-            writeDebugLog('INFO', `Watch root set: ${currentRoot} (mode=${effectiveMode})`);
-        }
-
-        const masterBinName = path.parse(projPath).name;
-        const encMasterBin = encodeURIComponent(masterBinName);
-        let didModifyProject = false;
-        let hasMorePendingWork = false;
-
-        // 1. Fetch existing items + item names (for .prtextstyle) + sequence names (for XMP fallback)
-        const tJsx0 = Date.now();
-        const itemsRaw = await evalJSX('daFelix_getProjectItems()');
-        const namesRaw = await evalJSX('daFelix_getAllItemNames()');
-        const seqsRaw = await evalJSX('daFelix_getSequenceNames()');
-        jsxItemsMs = Date.now() - tJsx0;
-
-        if (jsxItemsMs > 400) {
-            nextDelay = SLOW_SCAN_INTERVAL_MS;
-        }
-
-        if (itemsRaw === "EvalScript error.") {
-            if (!loggedJsxError) {
-                loggedJsxError = true;
-                log("JSX error: jsx/host.jsx is outdated. Reloading...", 'ERROR');
-                await ensureHostJsxLoaded();
-            }
-            isSyncing = false;
-            scheduleNextSync(BASE_SCAN_INTERVAL_MS);
-            return;
-        }
-
-        const projectItems = itemsRaw
-            ? itemsRaw.split('|||').filter(Boolean).map(entry => {
-                const parts = entry.split(':::');
-                return {
-                    mediaPath: parts[0],
-                    canRelink: parts[1] === '1',
-                    binPath: parts[2] || ""
-                };
-            })
-            : [];
-
-        const existingItemNames = new Set();
-        if (namesRaw && namesRaw !== "EvalScript error.") {
-            for (const encName of namesRaw.split('|||')) {
-                if (!encName) continue;
-                try {
-                    const decoded = decodeURIComponent(encName).trim().normalize('NFC').toLowerCase();
-                    if (decoded) existingItemNames.add(decoded);
-                } catch (e) {}
-            }
-        }
-
-        const seqNamesNorm = [];
-        if (seqsRaw && seqsRaw !== "EvalScript error.") {
-            for (const encSeq of seqsRaw.split('|||')) {
-                if (!encSeq) continue;
-                try {
-                    const decoded = normalizeMetaStr(decodeURIComponent(encSeq));
-                    if (decoded) seqNamesNorm.push(decoded);
-                } catch (e) {}
-            }
-        }
-
-        // 2. Auto-collect external media into EXTERNAL/<GroupName> (with timing diagnostics)
-        const tExt0 = Date.now();
-        if (AUTO_COLLECT_EXTERNAL && projectItems.length > 0 && !isPaused) {
-            const externalBaseDir = path.join(currentRoot, EXTERNAL_FOLDER_NAME);
-
-            for (const item of projectItems) {
-                if (isPaused) break;
-                if (statsExternal >= MAX_EXTERNAL_PER_TICK) {
-                    hasMorePendingWork = true;
-                    break;
-                }
-                if (!item.canRelink || !item.mediaPath) continue;
-
-                const normOld = normalizeForCompare(item.mediaPath);
-                if (failedExternalPaths.has(normOld)) continue;
-                if (path.extname(item.mediaPath).toLowerCase() === '.prproj') continue;
-
-                if (!(await isPathInsideDirAsync(item.mediaPath, currentRoot, currentRootRealPath))) {
-                    const tItem0 = Date.now();
-                    try {
-                        let srcStat;
-                        try {
-                            srcStat = await fsp.stat(item.mediaPath);
-                        } catch (e) {
-                            continue;
-                        }
-                        if (!srcStat.isFile() || srcStat.size === 0) continue;
-                        if (!(await isFileUnlockedAsync(item.mediaPath))) continue;
-
-                        const groupName = getExternalGroupName(item.mediaPath);
-                        const targetDiskDir = path.join(externalBaseDir, groupName);
-                        await fsp.mkdir(targetDiskDir, { recursive: true });
-
-                        const { destPath, alreadyCopied } = await getUniqueDestPathAsync(
-                            targetDiskDir,
-                            path.basename(item.mediaPath),
-                            srcStat.size
-                        );
-
-                        if (!alreadyCopied) {
-                            await fsp.copyFile(item.mediaPath, destPath);
-                        }
-
-                        const relBinPath = path.join(EXTERNAL_FOLDER_NAME, groupName);
-                        const encOld = encodeURIComponent(item.mediaPath);
-                        const encNew = encodeURIComponent(destPath);
-                        const encExtBin = encodeURIComponent(relBinPath);
-
-                        const res = await evalJSX(
-                            `daFelix_relinkAndMove("${encOld}", "${encNew}", "${encMasterBin}", "${encExtBin}", ${SYNC_BIN_COLOR_INDEX})`
-                        );
-
-                        const itemElapsed = Date.now() - tItem0;
-                        if (itemElapsed > 2000) {
-                            writeDebugLog('WARN', `Slow external collect (${itemElapsed}ms): ${item.mediaPath}`);
-                        }
-
-                        if (res === "MOVED") {
-                            item.mediaPath = destPath;
-                            item.binPath = `${masterBinName}/${EXTERNAL_FOLDER_NAME}/${groupName}`;
-                            recordFileSize(normalizeForCompare(destPath), srcStat.size);
-                            didModifyProject = true;
-                            statsExternal++;
-                            log(`External/${groupName} -> ${path.basename(destPath)}`);
-                            await sleep(80);
-                        } else {
-                            failedExternalPaths.add(normOld);
-                        }
-                    } catch (e) {
-                        failedExternalPaths.add(normOld);
-                        writeDebugLog('WARN', `External collect failed for ${item.mediaPath}: ${e.message}`);
-                    }
-                }
-            }
-        }
-        extMs = Date.now() - tExt0;
-
-        // 3. Async disk scan
-        const tScan0 = Date.now();
-        const { files: diskFiles, hitLimit } = await scanDiskFilesAsync(currentRoot);
-        diskScanMs = Date.now() - tScan0;
-        diskFileCount = diskFiles.length;
-
-        // True safety brake: abort importing/moving when folder exceeds MAX_SCAN_FILES
-        if (hitLimit) {
-            if (rootPathEl) {
-                rootPathEl.classList.add('warning');
-                rootPathEl.textContent = `Paused: >${MAX_SCAN_FILES} files in folder — check Watch Mode!`;
-            }
-            if (warnedScanLimitForRoot !== currentRoot) {
-                warnedScanLimitForRoot = currentRoot;
-                log(`Safety stop: >${MAX_SCAN_FILES} files in folder. Import halted — check Watch Mode!`, 'WARN');
-            }
-            isSyncing = false;
-            scheduleNextSync(SLOW_SCAN_INTERVAL_MS);
-            return;
-        }
-
-        if (diskFiles.length > 0 && !isPaused) {
-            const tMiss0 = Date.now();
-            const existingByPath = new Map();
-            const missingByName = new Map();
-
-            for (const item of projectItems) {
-                if (!item.mediaPath) continue;
-                const norm = normalizeForCompare(item.mediaPath);
-                existingByPath.set(norm, item);
-
-                if (!(await pathExistsAsync(item.mediaPath))) {
-                    const baseName = path.basename(item.mediaPath).toLowerCase();
-                    if (!missingByName.has(baseName)) {
-                        missingByName.set(baseName, []);
-                    }
-                    missingByName.get(baseName).push({
-                        oldPath: item.mediaPath,
-                        size: knownFileSizes[norm]
-                    });
-                }
-            }
-            missMs = Date.now() - tMiss0;
-
-            const existingMovesQueue = [];
-            const newImportsByDir = new Map();
-
-            for (const f of diskFiles) {
-                if (isPaused) break;
-                const norm = normalizeForCompare(f.fullPath);
-                const extLower = path.extname(f.fullPath).toLowerCase();
-                recordFileSize(norm, f.size);
-
-                // Match .prtextstyle by item name (since Premiere reports empty getMediaPath() for them)
-                if (extLower === '.prtextstyle') {
-                    const parsedStyle = path.parse(f.fullPath);
-                    const nameWithExt = parsedStyle.base.trim().normalize('NFC').toLowerCase();
-                    const nameNoExt = parsedStyle.name.trim().normalize('NFC').toLowerCase();
-                    if (existingItemNames.has(nameWithExt) || existingItemNames.has(nameNoExt)) {
-                        statsSkippedStyleDup++;
-                        continue;
-                    }
-                }
-
-                const expectedBinPath = buildExpectedBinPath(masterBinName, f.relDir);
-                const existingItem = existingByPath.get(norm);
-
-                if (existingItem) {
-                    if (existingItem.binPath !== expectedBinPath && !attemptedPaths.has("move:" + norm)) {
-                        existingMovesQueue.push({ fullPath: f.fullPath, relDir: f.relDir, norm });
-                    }
-                    continue;
-                }
-
-                if (attemptedPaths.has(norm)) continue;
-                if (await isTempExportArtifactAsync(f.fullPath)) continue;
-
-                if (!(await isFileUnlockedAsync(f.fullPath))) {
-                    pendingSizes.set(norm, f.size);
-                    continue;
-                }
-
-                const prevSize = pendingSizes.get(norm);
-                if (prevSize === undefined || prevSize !== f.size) {
-                    pendingSizes.set(norm, f.size);
-                    continue;
-                }
-
-                pendingSizes.delete(norm);
-                attemptedPaths.add(norm);
-
-                // Deep metadata check for video/audio exports (still frames stay imported)
-                if (XMP_CHECK_EXTENSIONS.has(extLower)) {
-                    const tXmp0 = Date.now();
-                    const xmpRes = await evalExportMetadataAsync(f.fullPath, currentProjectPath, currentRoot, seqNamesNorm);
-                    xmpMs += Date.now() - tXmp0;
-
-                    if (xmpRes.skip) {
-                        statsSkippedExport++;
-                        log(`Skipped own export: ${path.basename(f.fullPath)}`);
-                        writeDebugLog('XMP', `Skipped "${path.basename(f.fullPath)}" reason=${xmpRes.reason} | ${xmpRes.detail}`);
-                        continue;
-                    } else {
-                        writeDebugLog('XMP', `Allow import "${path.basename(f.fullPath)}" reason=${xmpRes.reason} | ${xmpRes.detail}`);
-                    }
-                }
-
-                const baseName = path.basename(f.fullPath).toLowerCase();
-                const candidates = missingByName.get(baseName) || [];
-                let matchedIdx = candidates.findIndex(c => typeof c.size === 'number' && c.size === f.size);
-                if (matchedIdx === -1 && candidates.length === 1 && candidates[0].size === undefined) {
-                    matchedIdx = 0;
-                }
-
-                if (matchedIdx !== -1) {
-                    const matched = candidates.splice(matchedIdx, 1)[0];
-                    const encOld = encodeURIComponent(matched.oldPath);
-                    const encFile = encodeURIComponent(f.fullPath);
-                    const encRel = encodeURIComponent(f.relDir);
-                    const res = await evalJSX(
-                        `daFelix_relinkAndMove("${encOld}", "${encFile}", "${encMasterBin}", "${encRel}", ${SYNC_BIN_COLOR_INDEX})`
-                    );
-                    if (res === "MOVED") {
-                        didModifyProject = true;
-                        statsRelinked++;
-                        log(`Moved: ${path.basename(f.fullPath)}`);
-                        await sleep(60);
-                        continue;
-                    }
-                }
-
-                const dirKey = f.relDir || "";
-                if (!newImportsByDir.has(dirKey)) {
-                    newImportsByDir.set(dirKey, []);
-                }
-                newImportsByDir.get(dirKey).push(f);
-            }
-
-            if (existingMovesQueue.length > 0 && !isPaused) {
-                const toMoveNow = existingMovesQueue.slice(0, MAX_MOVES_PER_TICK);
-                if (existingMovesQueue.length > MAX_MOVES_PER_TICK) {
-                    hasMorePendingWork = true;
-                }
-
-                for (let i = 0; i < toMoveNow.length; i += MOVE_BATCH_SIZE) {
-                    if (isPaused) break;
-                    const chunk = toMoveNow.slice(i, i + MOVE_BATCH_SIZE);
-                    for (const entry of chunk) {
-                        attemptedPaths.add("move:" + entry.norm);
-                    }
-                    const payload = chunk
-                        .map(entry => `${encodeURIComponent(entry.fullPath)}:::${encodeURIComponent(entry.relDir)}`)
-                        .join("|||");
-
-                    const res = await evalJSX(
-                        `daFelix_moveItemsBatch("${payload}", "${encMasterBin}", ${SYNC_BIN_COLOR_INDEX})`
-                    );
-                    const count = parseInt(res, 10) || 0;
-                    if (count > 0) {
-                        statsMovedExisting += count;
-                        didModifyProject = true;
-                    }
-                    await sleep(120);
-                }
-
-                if (statsMovedExisting > 0) {
-                    log(`Organized ${statsMovedExisting} existing clip(s) into project bins.`);
-                }
-            }
-
-            for (const [relDir, filesInDir] of newImportsByDir.entries()) {
-                if (isPaused) break;
-                const encRel = encodeURIComponent(relDir);
-
-                for (let i = 0; i < filesInDir.length; i += IMPORT_BATCH_SIZE) {
-                    if (isPaused) break;
-                    const chunk = filesInDir.slice(i, i + IMPORT_BATCH_SIZE);
-                    const encodedPaths = chunk.map(f => encodeURIComponent(f.fullPath)).join("|||");
-
-                    await evalJSX(
-                        `daFelix_importFilesBatch("${encodedPaths}", "${encMasterBin}", "${encRel}", ${SYNC_BIN_COLOR_INDEX})`
-                    );
-                    didModifyProject = true;
-                    statsImported += chunk.length;
-
-                    if (chunk.length === 1) {
-                        log(`+ ${path.basename(chunk[0].fullPath)}`);
-                    } else {
-                        log(`+ Imported ${chunk.length} files into ${relDir || masterBinName}`);
-                    }
-                    await sleep(120);
-                }
-            }
-        }
-
-        if (didModifyProject && !isPaused) {
-            await evalJSX(`daFelix_cleanEmptyBins("${encMasterBin}")`);
-        }
-
-        const totalMs = Date.now() - tStart;
-        const hadActivity = (statsMovedExisting + statsRelinked + statsImported + statsExternal + statsSkippedExport) > 0;
-        if (!hasLoggedFirstSyncForRoot || hadActivity || totalMs > 250) {
-            hasLoggedFirstSyncForRoot = true;
-            writeDebugLog(
-                'PERF',
-                `Sync ${totalMs}ms (jsx=${jsxItemsMs}ms, extMs=${extMs}ms, scan=${diskScanMs}ms, miss=${missMs}ms, xmp=${xmpMs}ms, ` +
-                `diskFiles=${diskFileCount}, projItems=${projectItems.length}, orgMoved=${statsMovedExisting}, relinked=${statsRelinked}, ` +
-                `imported=${statsImported}, external=${statsExternal}, skippedExport=${statsSkippedExport}, styleMatch=${statsSkippedStyleDup})`
-            );
-        }
-
-        if (hasMorePendingWork && !isPaused) {
-            nextDelay = BATCH_CONTINUE_DELAY_MS;
-        }
-    } catch (err) {
-        log(`Error: ${err.message}`, 'ERROR');
+    if (projPath === "EvalScript error." && !loggedJsxError) {
+        loggedJsxError = true;
+        log("JSX error: reloading host.jsx...", 'WARN');
+        await ensureHostJsxLoaded();
     }
 
-    isSyncing = false;
-    scheduleNextSync(nextDelay);
+    if (!projPath || projPath === 'undefined' || projPath === "EvalScript error." || !(await pathExistsAsync(projPath))) {
+        currentProjectPath = "";
+        forgetCurrentRoot();
+        const defMode = getDefaultMode();
+        if (rootPathEl) {
+            rootPathEl.classList.remove('warning');
+            rootPathEl.textContent = "No saved Premiere project open.";
+        }
+        updateModeButtonsUI(defMode, defMode === 'custom');
+        return BASE_SCAN_INTERVAL_MS;
+    }
+
+    currentProjectPath = projPath;
+    const config = getProjectConfig(projPath);
+    const { folder: targetRoot, effectiveMode, needsFolder } = await resolveWatchFolderAsync(projPath, config);
+
+    updateModeButtonsUI(effectiveMode, needsFolder);
+
+    if (needsFolder) {
+        currentRoot = "";
+        if (rootPathEl) {
+            rootPathEl.classList.add('warning');
+            rootPathEl.textContent = "Custom mode: click Custom to select a watch folder";
+        }
+        return BASE_SCAN_INTERVAL_MS;
+    }
+
+    // Refuse to auto-scan system/home/Desktop/drive root folders
+    if (isDangerousWatchRoot(targetRoot)) {
+        currentRoot = "";
+        if (rootPathEl) {
+            rootPathEl.classList.add('warning');
+            rootPathEl.textContent = `Safety stop: "${path.basename(targetRoot) || targetRoot}" is too broad. Use Custom or move project into its own folder.`;
+        }
+        if (warnedUnsafeRoot !== targetRoot) {
+            warnedUnsafeRoot = targetRoot;
+            log(`Safety stop: refusing to watch "${targetRoot}". Change Watch Mode.`, 'WARN');
+        }
+        return SLOW_SCAN_INTERVAL_MS;
+    }
+    warnedUnsafeRoot = "";
+
+    if (rootPathEl) rootPathEl.classList.remove('warning');
+
+    if (targetRoot !== currentRoot || projPath !== sessionProjectPath) {
+        currentRoot = targetRoot;
+        sessionProjectPath = projPath;
+        currentRootRealPath = await fsp.realpath(currentRoot).catch(() => currentRoot);
+        resetSyncSession();
+        if (rootPathEl) rootPathEl.textContent = currentRoot;
+        log(`Watching (${effectiveMode}): ${path.basename(currentRoot)}`);
+        writeDebugLog('INFO', `Watch root set: ${currentRoot} (mode=${effectiveMode})`);
+    }
+
+    // The mode buttons can reset currentRoot while we work, so this pass keeps its own copy
+    const watchRoot = currentRoot;
+    const watchRootReal = currentRootRealPath;
+    const masterBinName = path.parse(projPath).name;
+    let hasMorePendingWork = false;
+
+    // 1. Everything we need to know about the project, in one pass
+    const tJsx0 = Date.now();
+    const snapshot = parseSnapshot(await callHost(projPath, 'daFelix_getSnapshot'));
+    jsxItemsMs = Date.now() - tJsx0;
+
+    if (jsxItemsMs > 400) {
+        nextDelay = SLOW_SCAN_INTERVAL_MS;
+    }
+
+    if (!snapshot) {
+        if (!loggedJsxError) {
+            loggedJsxError = true;
+            log("JSX error: could not read the project. Reloading host.jsx...", 'ERROR');
+            await ensureHostJsxLoaded();
+        }
+        return BASE_SCAN_INTERVAL_MS;
+    }
+
+    const projectItems = snapshot.items;
+    const existingItemNames = new Set(snapshot.names.map((n) => n.trim().normalize('NFC').toLowerCase()));
+    const seqNamesNorm = snapshot.sequences.map(normalizeMetaStr).filter(Boolean);
+
+    // 2. Auto-collect external media into EXTERNAL/<GroupName> (with timing diagnostics)
+    const tExt0 = Date.now();
+    if (AUTO_COLLECT_EXTERNAL && projectItems.length > 0 && !isPaused) {
+        const externalBaseDir = path.join(watchRoot, EXTERNAL_FOLDER_NAME);
+
+        for (const item of projectItems) {
+            if (isPaused) break;
+            if (statsExternal >= MAX_EXTERNAL_PER_TICK) {
+                hasMorePendingWork = true;
+                break;
+            }
+            if (!item.canRelink || !item.mediaPath) continue;
+
+            const normOld = normalizeForCompare(item.mediaPath);
+            if (failedExternalPaths.has(normOld)) continue;
+            if (path.extname(item.mediaPath).toLowerCase() === '.prproj') continue;
+
+            if (!(await isPathInsideDirAsync(item.mediaPath, watchRoot, watchRootReal))) {
+                const tItem0 = Date.now();
+                try {
+                    let srcStat;
+                    try {
+                        srcStat = await fsp.stat(item.mediaPath);
+                    } catch (e) {
+                        continue;
+                    }
+                    if (!srcStat.isFile() || srcStat.size === 0) continue;
+                    if (!(await isFileUnlockedAsync(item.mediaPath))) continue;
+
+                    const groupName = getExternalGroupName(item.mediaPath);
+                    const targetDiskDir = path.join(externalBaseDir, groupName);
+                    await fsp.mkdir(targetDiskDir, { recursive: true });
+
+                    const { destPath, alreadyCopied } = await getUniqueDestPathAsync(
+                        targetDiskDir,
+                        item.mediaPath,
+                        srcStat.size
+                    );
+
+                    if (!alreadyCopied) {
+                        await copyFileSafelyAsync(item.mediaPath, destPath, srcStat);
+                    }
+
+                    const relBinPath = path.join(EXTERNAL_FOLDER_NAME, groupName);
+                    const attemptNo = (relinkAttempts.get(normOld) || 0) + 1;
+                    relinkAttempts.set(normOld, attemptNo);
+                    const relinked = attemptNo <= MAX_RELINK_ATTEMPTS && await relinkVerified(projPath, {
+                        oldPath: item.mediaPath,
+                        newPath: destPath,
+                        masterBin: masterBinName,
+                        relDir: relBinPath,
+                        moveAll: true
+                    });
+
+                    const itemElapsed = Date.now() - tItem0;
+                    if (itemElapsed > 2000) {
+                        writeDebugLog('WARN', `Slow external collect (${itemElapsed}ms): ${item.mediaPath}`);
+                    }
+
+                    if (relinked) {
+                        const newBin = buildExpectedBinPath(masterBinName, relBinPath);
+                        for (const other of projectItems) {
+                            if (other.mediaPath && normalizeForCompare(other.mediaPath) === normOld) {
+                                other.mediaPath = destPath;
+                                other.binPath = newBin;
+                            }
+                        }
+                        recordFileSize(normalizeForCompare(destPath), srcStat.size);
+                        statsExternal++;
+                        log(`External/${groupName} -> ${path.basename(destPath)}`);
+                        await sleep(80);
+                    } else {
+                        // The clip still uses the original. Do not import our copy as a second clip.
+                        failedExternalPaths.add(normOld);
+                        attemptedPaths.add(normalizeForCompare(destPath));
+                        log(`Could not relink ${path.basename(item.mediaPath)} - it still points outside the project.`, 'WARN');
+                    }
+                } catch (e) {
+                    if (e instanceof ProjectChangedError) throw e;
+                    if (e.retryLater) continue;
+                    failedExternalPaths.add(normOld);
+                    writeDebugLog('WARN', `External collect failed for ${item.mediaPath}: ${e.message}`);
+                }
+            }
+        }
+    }
+    extMs = Date.now() - tExt0;
+
+    // 3. Async disk scan
+    const tScan0 = Date.now();
+    const { files: diskFiles, hitLimit } = await scanDiskFilesAsync(watchRoot);
+    diskScanMs = Date.now() - tScan0;
+    diskFileCount = diskFiles.length;
+
+    // True safety brake: abort importing/moving when folder exceeds MAX_SCAN_FILES
+    if (hitLimit) {
+        if (rootPathEl) {
+            rootPathEl.classList.add('warning');
+            rootPathEl.textContent = `Paused: >${MAX_SCAN_FILES} files in folder — check Watch Mode!`;
+        }
+        if (warnedScanLimitForRoot !== watchRoot) {
+            warnedScanLimitForRoot = watchRoot;
+            log(`Safety stop: >${MAX_SCAN_FILES} files in folder. Import halted — check Watch Mode!`, 'WARN');
+        }
+        return SLOW_SCAN_INTERVAL_MS;
+    }
+
+    if (diskFiles.length > 0 && !isPaused) {
+        const tMiss0 = Date.now();
+        const existingByPath = new Map();
+        const missingByName = new Map();
+
+        for (const item of projectItems) {
+            if (!item.mediaPath) continue;
+            const norm = normalizeForCompare(item.mediaPath);
+            if (!existingByPath.has(norm)) existingByPath.set(norm, []);
+            existingByPath.get(norm).push(item);
+
+            if (!(await pathExistsAsync(item.mediaPath))) {
+                const baseName = path.basename(item.mediaPath).toLowerCase();
+                if (!missingByName.has(baseName)) {
+                    missingByName.set(baseName, []);
+                }
+                // Several clips of one missing file are relinked together
+                if (missingByName.get(baseName).some((m) => normalizeForCompare(m.oldPath) === norm)) continue;
+                missingByName.get(baseName).push({
+                    oldPath: item.mediaPath,
+                    size: knownFileSizes[norm]
+                });
+            }
+        }
+        missMs = Date.now() - tMiss0;
+
+        const existingMovesQueue = [];
+        const importedStyles = loadStyleImports()[normalizeForCompare(projPath)] || {};
+        const newImportsByDir = new Map();
+        const notImportedYet = new Map();
+
+        for (const f of diskFiles) {
+            if (isPaused) break;
+            const norm = normalizeForCompare(f.fullPath);
+            const extLower = path.extname(f.fullPath).toLowerCase();
+            recordFileSize(norm, f.size);
+
+            // Match .prtextstyle by item name (since Premiere reports empty getMediaPath() for them)
+            if (extLower === '.prtextstyle') {
+                const parsedStyle = path.parse(f.fullPath);
+                const nameWithExt = parsedStyle.base.trim().normalize('NFC').toLowerCase();
+                const nameNoExt = parsedStyle.name.trim().normalize('NFC').toLowerCase();
+                if (existingItemNames.has(nameWithExt) || existingItemNames.has(nameNoExt) || importedStyles[norm] === f.size) {
+                    statsSkippedStyleDup++;
+                    continue;
+                }
+            }
+
+            const expectedBinPath = buildExpectedBinPath(masterBinName, f.relDir);
+            const existingItems = existingByPath.get(norm);
+
+            if (existingItems) {
+                // One clip in the mirrored bin is enough; copies elsewhere belong to the editor
+                if (existingItems.some((it) => it.binPath === expectedBinPath)) {
+                    attemptedPaths.delete("move:" + norm);
+                } else if (!attemptedPaths.has("move:" + norm)) {
+                    existingMovesQueue.push({ mediaPath: existingItems[0].mediaPath, relDir: f.relDir, norm });
+                }
+                continue;
+            }
+
+            if (attemptedPaths.has(norm)) continue;
+            if (await isTempExportArtifactAsync(f.fullPath)) continue;
+
+            if (!(await isFileUnlockedAsync(f.fullPath))) {
+                pendingSizes.set(norm, f.size);
+                continue;
+            }
+
+            const prevSize = pendingSizes.get(norm);
+            if (prevSize === undefined || prevSize !== f.size) {
+                pendingSizes.set(norm, f.size);
+                continue;
+            }
+
+            pendingSizes.delete(norm);
+            attemptedPaths.add(norm);
+
+            // Deep metadata check for video/audio exports (still frames stay imported)
+            if (XMP_CHECK_EXTENSIONS.has(extLower)) {
+                const tXmp0 = Date.now();
+                const xmpRes = await evalExportMetadataAsync(f.fullPath, projPath, watchRoot, seqNamesNorm);
+                xmpMs += Date.now() - tXmp0;
+
+                if (xmpRes.skip) {
+                    statsSkippedExport++;
+                    log(`Skipped own export: ${path.basename(f.fullPath)}`);
+                    writeDebugLog('XMP', `Skipped "${path.basename(f.fullPath)}" reason=${xmpRes.reason} | ${xmpRes.detail}`);
+                    continue;
+                } else {
+                    writeDebugLog('XMP', `Allow import "${path.basename(f.fullPath)}" reason=${xmpRes.reason} | ${xmpRes.detail}`);
+                }
+            }
+
+            const baseName = path.basename(f.fullPath).toLowerCase();
+            const candidates = missingByName.get(baseName) || [];
+            let matchedIdx = candidates.findIndex(c => typeof c.size === 'number' && c.size === f.size);
+            if (matchedIdx === -1 && candidates.length === 1 && candidates[0].size === undefined) {
+                matchedIdx = 0;
+            }
+
+            if (matchedIdx !== -1) {
+                const matched = candidates.splice(matchedIdx, 1)[0];
+                const oldRel = path.relative(normalizeForCompare(watchRoot), normalizeForCompare(matched.oldPath));
+                const wasInside = oldRel && !oldRel.startsWith('..') && !path.isAbsolute(oldRel);
+                const oldRelDir = wasInside ? path.relative(watchRoot, path.dirname(matched.oldPath)) : "";
+                const relinked = await relinkVerified(projPath, {
+                    oldPath: matched.oldPath,
+                    newPath: f.fullPath,
+                    masterBin: masterBinName,
+                    relDir: f.relDir,
+                    preferredBin: wasInside ? buildExpectedBinPath(masterBinName, oldRelDir) : "",
+                    moveAll: false
+                });
+                if (relinked) {
+                    statsRelinked++;
+                    log(`Moved: ${path.basename(f.fullPath)}`);
+                    await sleep(60);
+                    continue;
+                }
+            }
+
+            const dirKey = f.relDir || "";
+            if (!newImportsByDir.has(dirKey)) {
+                newImportsByDir.set(dirKey, []);
+            }
+            newImportsByDir.get(dirKey).push(f);
+            notImportedYet.set(norm, f.size);
+        }
+
+        if (existingMovesQueue.length > 0 && !isPaused) {
+            const toMoveNow = existingMovesQueue.slice(0, MAX_MOVES_PER_TICK);
+            if (existingMovesQueue.length > MAX_MOVES_PER_TICK) {
+                hasMorePendingWork = true;
+            }
+
+            for (let i = 0; i < toMoveNow.length; i += MOVE_BATCH_SIZE) {
+                if (isPaused) break;
+                const chunk = toMoveNow.slice(i, i + MOVE_BATCH_SIZE);
+                for (const entry of chunk) {
+                    attemptedPaths.add("move:" + entry.norm);
+                }
+                const payload = chunk
+                    .map(entry => `${encodeURIComponent(entry.mediaPath)}:::${encodeURIComponent(entry.relDir)}`)
+                    .join("|||");
+
+                statsMovedExisting += await evalMoveBatch(projPath, payload, masterBinName);
+                await sleep(120);
+            }
+
+            if (statsMovedExisting > 0) {
+                log(`Organized ${statsMovedExisting} existing clip(s) into project bins.`);
+            }
+        }
+
+        for (const [relDir, filesInDir] of newImportsByDir.entries()) {
+            if (isPaused) break;
+            for (let i = 0; i < filesInDir.length; i += IMPORT_BATCH_SIZE) {
+                if (isPaused) break;
+                const chunk = filesInDir.slice(i, i + IMPORT_BATCH_SIZE);
+                const encodedPaths = chunk.map(f => encodeURIComponent(f.fullPath)).join("|||");
+
+                const res = await evalJSX(
+                    `daFelix_importFilesBatch("${encodeURIComponent(projPath)}", "${encodedPaths}", "${encodeURIComponent(masterBinName)}", "${encodeURIComponent(relDir)}", ${SYNC_BIN_COLOR_INDEX})`
+                );
+                if (res === "WRONG_PROJECT") throw new ProjectChangedError("Active project changed");
+                for (const f of chunk) notImportedYet.delete(normalizeForCompare(f.fullPath));
+                if (!(parseInt(res, 10) > 0)) {
+                    log(`Premiere refused to import ${chunk.length} file(s) into ${relDir || masterBinName}`, 'WARN');
+                    continue;
+                }
+                statsImported += chunk.length;
+                const styles = chunk.filter((f) => path.extname(f.fullPath).toLowerCase() === '.prtextstyle');
+                if (styles.length > 0) rememberStyleImports(projPath, styles);
+
+                if (chunk.length === 1) {
+                    log(`+ ${path.basename(chunk[0].fullPath)}`);
+                } else {
+                    log(`+ Imported ${chunk.length} files into ${relDir || masterBinName}`);
+                }
+                await sleep(120);
+            }
+        }
+
+        // Pause was pressed in the middle: import the rest after Resume
+        for (const [norm, size] of notImportedYet) {
+            attemptedPaths.delete(norm);
+            pendingSizes.set(norm, size);
+        }
+    }
+
+    const totalMs = Date.now() - tStart;
+    const hadActivity = (statsMovedExisting + statsRelinked + statsImported + statsExternal + statsSkippedExport) > 0;
+    if (!hasLoggedFirstSyncForRoot || hadActivity || totalMs > SLOW_SYNC_LOG_MS) {
+        hasLoggedFirstSyncForRoot = true;
+        writeDebugLog(
+            'PERF',
+            `Sync ${totalMs}ms (wait=${waitMs}ms, jsx=${jsxItemsMs}ms, extMs=${extMs}ms, scan=${diskScanMs}ms, miss=${missMs}ms, xmp=${xmpMs}ms, ` +
+            `diskFiles=${diskFileCount}, projItems=${projectItems.length}, orgMoved=${statsMovedExisting}, relinked=${statsRelinked}, ` +
+            `imported=${statsImported}, external=${statsExternal}, skippedExport=${statsSkippedExport}, styleMatch=${statsSkippedStyleDup})`
+        );
+    }
+
+    if (hasMorePendingWork && !isPaused) {
+        nextDelay = BATCH_CONTINUE_DELAY_MS;
+    }
+
+    return nextDelay;
 }
 
 // ==========================================
@@ -1887,7 +2234,7 @@ if (modeSameBtn) {
         setDefaultMode('same');
         if (currentProjectPath) {
             saveProjectConfig(currentProjectPath, { mode: 'same' });
-            currentRoot = "";
+            forgetCurrentRoot();
             runSync();
         } else {
             updateModeButtonsUI('same', false);
@@ -1900,7 +2247,7 @@ if (modeParentBtn) {
         setDefaultMode('parent');
         if (currentProjectPath) {
             saveProjectConfig(currentProjectPath, { mode: 'parent' });
-            currentRoot = "";
+            forgetCurrentRoot();
             runSync();
         } else {
             updateModeButtonsUI('parent', false);
@@ -1927,7 +2274,14 @@ if (modeCustomBtn) {
 
         const startDir = hasPrevValid ? prevCustomPath : (currentRoot || path.dirname(currentProjectPath));
         const encStart = encodeURIComponent(startDir);
-        const res = await evalJSX(`daFelix_selectFolder("${encStart}")`);
+        const dialogProject = currentProjectPath;
+        let res;
+        isDialogOpen = true;
+        try {
+            res = await evalJSX(`daFelix_selectFolder("${encStart}")`);
+        } finally {
+            isDialogOpen = false;
+        }
 
         if (res && res.startsWith("ERR:")) {
             log(`Folder dialog error: ${decodeURIComponent(res.slice(4))}`, 'ERROR');
@@ -1938,8 +2292,8 @@ if (modeCustomBtn) {
         if (res && res !== "" && res !== "EvalScript error.") {
             const selected = path.normalize(decodeURIComponent(res));
             if (await pathExistsAsync(selected)) {
-                saveProjectConfig(currentProjectPath, { mode: 'custom', customPath: selected });
-                currentRoot = "";
+                saveProjectConfig(dialogProject, { mode: 'custom', customPath: selected });
+                forgetCurrentRoot();
                 log(`Custom folder: ${path.basename(selected)}`);
                 runSync();
                 return;
@@ -1947,7 +2301,7 @@ if (modeCustomBtn) {
         }
 
         if (!hasPrevValid) {
-            currentRoot = "";
+            forgetCurrentRoot();
             if (rootPathEl) {
                 rootPathEl.classList.add('warning');
                 rootPathEl.textContent = "Custom mode: click Custom to select a watch folder";
@@ -1957,11 +2311,16 @@ if (modeCustomBtn) {
     });
 }
 
+function applyPausedState() {
+    if (toggleBtn) toggleBtn.textContent = isPaused ? "Resume" : "Pause";
+    if (dotEl) dotEl.classList.toggle('paused', isPaused);
+    try { sessionStorage.setItem(PAUSED_SESSION_KEY, isPaused ? "1" : "0"); } catch (e) {}
+}
+
 if (toggleBtn) {
     toggleBtn.addEventListener('click', () => {
         isPaused = !isPaused;
-        toggleBtn.textContent = isPaused ? "Resume" : "Pause";
-        if (dotEl) dotEl.classList.toggle('paused', isPaused);
+        applyPausedState();
         log(isPaused ? "Sync paused." : "Sync resumed.");
         if (!isPaused) scheduleNextSync(200);
     });
@@ -1970,10 +2329,8 @@ if (toggleBtn) {
 if (syncBtn) {
     syncBtn.addEventListener('click', (e) => {
         if (e.shiftKey) {
-            attemptedPaths.clear();
-            failedExternalPaths.clear();
-            pendingSizes.clear();
-            warnedScanLimitForRoot = "";
+            resetSyncSession();
+            if (currentProjectPath) forgetStyleImports(currentProjectPath);
             warnedUnsafeRoot = "";
             silentUpdateFailedVer = "";
             log("Force rescanning & checking for updates...");
@@ -2002,12 +2359,33 @@ if (syncBtn) {
         }
     }
 
+    const updateState = readUpdateState();
+    if (updateState.status === 'rolledback' && !updateState.reported) {
+        log(`v${updateState.to} did not start (${updateState.reason}). Went back to v${PLUGIN_VERSION}.`, 'ERROR');
+        try { writeUpdateState({ ...updateState, reported: true }); } catch (e) {}
+    }
+
+    // An update reloads the panel; a paused panel must stay paused
+    try { isPaused = sessionStorage.getItem(PAUSED_SESSION_KEY) === "1"; } catch (e) {}
+    applyPausedState();
+
     applyCompactState(localStorage.getItem(COMPACT_MODE_KEY) === "1");
     const defMode = getDefaultMode();
     updateModeButtonsUI(defMode, defMode === 'custom');
 
-    await ensureHostJsxLoaded();
-    scheduleNextSync(1000);
+    // Update checks start first: whatever else fails, a fixed version can still arrive
     setTimeout(() => checkRemoteFeed(false), 2000);
     setInterval(() => checkRemoteFeed(false), FEED_POLL_INTERVAL_MS);
+    const boot = window.DaFelixBoot;
+    if (boot) boot.mainReady = true;
+
+    const hostRes = await ensureHostJsxLoaded();
+    if (boot) {
+        if (typeof hostRes === 'string' && hostRes.startsWith('ERR')) {
+            if (boot.fail(`host.jsx: ${hostRes}`)) return;
+        } else if (hostRes === "OK") {
+            boot.confirm();
+        }
+    }
+    scheduleNextSync(1000);
 })();

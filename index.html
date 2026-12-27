@@ -1,4 +1,5 @@
 <!DOCTYPE html>
+<!-- DAFELIX_FILE_VERSION: 1.4.6 -->
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -376,7 +377,7 @@
     <div class="header">
         <div class="title">
             <span id="dot" class="status-dot"></span>DaFelix Sync
-            <span id="versionTag" class="version-tag">v1.4.5</span>
+            <span id="versionTag" class="version-tag">v1.4.6</span>
         </div>
         <button id="compactBtn" class="compact-toggle" title="Toggle Compact Mode" aria-label="Toggle Compact Mode">
             <svg viewBox="0 0 16 16" fill="currentColor">
@@ -449,6 +450,82 @@
         </div>
     </div>
 
-    <script src="main.js"></script>
+    <!-- Starts main.js. If a freshly installed update does not come up, puts the previous version back. -->
+    <script id="dafelix-boot">
+    (function () {
+        var fs, path, dir, updDir, stateFile;
+        var boot = window.DaFelixBoot = { mainReady: false, confirm: function () {}, fail: function () {} };
+
+        function readState() {
+            try { return JSON.parse(fs.readFileSync(stateFile, 'utf8')) || {}; } catch (e) { return {}; }
+        }
+        function writeState(s) {
+            fs.writeFileSync(stateFile + '.tmp', JSON.stringify(s, null, 2), 'utf8');
+            fs.renameSync(stateFile + '.tmp', stateFile);
+        }
+        function isPending() { return readState().status === 'pending'; }
+
+        // Returns true if the previous version was restored (the panel then reloads)
+        function rollback(reason) {
+            var s = readState();
+            if (s.status !== 'pending') return false;
+            var files = Array.isArray(s.files) ? s.files : [];
+            var backupDir = path.join(updDir, 'backup');
+            var complete = files.length > 0 && files.every(function (f) {
+                return fs.existsSync(path.join(backupDir, f));
+            });
+            if (complete) {
+                files.forEach(function (f) {
+                    fs.copyFileSync(path.join(backupDir, f), path.join(dir, f));
+                });
+            }
+            s.status = complete ? 'rolledback' : 'rollback-failed';
+            s.reason = String(reason);
+            s.badVersions = (s.badVersions || []).concat(String(s.to));
+            writeState(s);
+            if (complete) window.location.reload();
+            return complete;
+        }
+
+        function startMain() {
+            var el = document.createElement('script');
+            el.src = 'main.js';
+            el.onerror = function () { boot.fail('main.js did not load'); };
+            document.body.appendChild(el);
+        }
+
+        try {
+            fs = require('fs');
+            path = require('path');
+            dir = (typeof __dirname === 'string' && __dirname) ? __dirname : path.dirname(decodeURIComponent(window.location.pathname).replace(/^\/([A-Za-z]:)/, '$1'));
+            updDir = path.join(dir, '_update');
+            stateFile = path.join(updDir, 'state.json');
+
+            boot.fail = function (reason) {
+                try { return rollback(reason); } catch (e) { return false; }
+            };
+            boot.confirm = function () {
+                try {
+                    var s = readState();
+                    if (s.status !== 'pending') return;
+                    s.status = 'ok';
+                    writeState(s);
+                } catch (e) {}
+            };
+
+            if (isPending()) {
+                var st = readState();
+                st.attempts = (st.attempts || 0) + 1;
+                writeState(st);
+                if (st.attempts > 2 && rollback('did not finish starting twice')) return;
+                setTimeout(function () {
+                    if (!boot.mainReady) boot.fail('not ready after 30 seconds');
+                }, 30000);
+            }
+        } catch (e) {}
+
+        startMain();
+    })();
+    </script>
 </body>
 </html>
