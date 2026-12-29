@@ -10,11 +10,12 @@ const { execFile } = require('child_process');
 // ==========================================
 // Constants & GitHub Feed URL
 // ==========================================
-const PLUGIN_VERSION = "1.4.7";
+const PLUGIN_VERSION = "1.5.3";
 const REMOTE_FEED_URL = "https://raw.githubusercontent.com/doobif/DaFelixSync/refs/heads/main/feed.json";
 
 const BASE_SCAN_INTERVAL_MS = 4000;
 const SLOW_SCAN_INTERVAL_MS = 8000;
+const QUICK_RECHECK_MS = 1000; // while a returned file is being relinked
 const BATCH_CONTINUE_DELAY_MS = 900;
 const FEED_POLL_INTERVAL_MS = 5 * 60 * 1000;   // Notices and plugin updates, one small file
 const FEED_BACKOFF_MS = 30 * 60 * 1000;        // If GitHub says we ask too often
@@ -41,6 +42,10 @@ const COMPARE_SAMPLES = 32;
 const COMPARE_SAMPLE_BYTES = 256 * 1024;
 const TEMP_COPY_PREFIX = '.dafelix_tmp_';
 
+const MIRROR_PREFIX = "Mirrored - ";
+const SETTLE_MS = 30 * 1000;      // Recordings and raw video streams: wait until nobody writes to them
+const MOVE_OUT_DELAY_MS = 8000;   // How long the editor's own things may sit in the mirrored bin
+
 // Deep metadata reading limits
 const META_MAX_SINGLE_BOX = 16 * 1024 * 1024;
 const META_MAX_TOTAL_BYTES = 32 * 1024 * 1024;
@@ -51,6 +56,9 @@ const PROJECT_CONFIGS_KEY = "dafelix_project_configs_v2";
 const DEFAULT_MODE_KEY = "dafelix_default_mode_v2";
 const COMPACT_MODE_KEY = "dafelix_compact_v1";
 const KNOWN_SIZES_KEY = "dafelix_known_sizes_v1";
+// Premiere reports clips as offline while it is still loading them after a project was opened
+const LOADING_GRACE_MS = 30 * 1000;
+const FILE_STAMPS_KEY = "dafelix_file_stamps_v1";
 const NOTICE_STATE_KEY = "dafelix_notice_state_v1";
 const STYLE_IMPORTS_KEY = "dafelix_style_imports_v1";
 const PAUSED_SESSION_KEY = "dafelix_paused_v1"; // sessionStorage: survives a panel reload, not a restart
@@ -59,11 +67,6 @@ const JUST_UPDATED_KEY = "dafelix_just_updated_v1";
 const IGNORED_FOLDERS_LOWER = new Set([
     'proxies',
     'proxy',
-    'adobe premiere pro auto-save',
-    'adobe premiere pro video previews',
-    'adobe premiere pro audio previews',
-    'adobe premiere pro captured audio',
-    'adobe premiere pro captured video',
     'motion graphics template media',
     '$recycle.bin',
     'system volume information',
@@ -75,17 +78,52 @@ const IGNORED_FOLDERS_LOWER = new Set([
     'site-packages'
 ]);
 
-const ALLOWED_EXTENSIONS = new Set([
+// Also the Beta version: "Adobe Premiere Pro (Beta) Auto-Save"
+const IGNORED_FOLDER_RE = /^adobe premiere pro( \(beta\))? (auto-save|video previews|audio previews)$/i;
+const CAPTURED_FOLDER_RE = /[\\/]adobe premiere pro( \(beta\))? captured [^\\/]*[\\/]/i;
+
+function isIgnoredFolder(name) {
+    return IGNORED_FOLDERS_LOWER.has(name.toLowerCase()) || IGNORED_FOLDER_RE.test(name);
+}
+
+// Imported together in groups of 12. Everything else goes in one by one, so a format
+// that Premiere refuses on this computer does not stop its neighbours.
+const COMMON_EXTENSIONS = new Set([
     '.mp4', '.mov', '.mxf', '.avi', '.mkv', '.mts', '.ts',
     '.wav', '.mp3', '.aac', '.m4a', '.aif', '.aiff',
     '.png', '.jpg', '.jpeg', '.psd', '.ai', '.tif', '.tiff', '.webp', '.svg',
     '.prtextstyle'
 ]);
 
+// Adobe's list of supported formats, without project files, EDL/XML and batch lists
+const ALLOWED_EXTENSIONS = new Set([
+    ...COMMON_EXTENSIONS,
+    '.3gp', '.3g2', '.asf', '.crm', '.dv', '.m1v', '.m2t', '.m2ts', '.m2v', '.m4v',
+    '.mpeg', '.mpe', '.mpg', '.r3d', '.vob', '.wmv',
+    '.asnd', '.bwf',
+    '.heic', '.heif', '.gif', '.bmp', '.dib', '.rle', '.dpx', '.exr', '.mxr', '.sxr',
+    '.eps', '.ico', '.jpe', '.jfif', '.tga', '.icb', '.vda', '.vst', '.ptl', '.prtl',
+    '.srt', '.stl', '.scc', '.mcc', '.dfxp'
+]);
+
+// Files that are one clip together: numbered film frames, and RED clips split into parts.
+// Numbered photos (JPG, PNG...) stay separate files.
+const FRAME_FILE_RE = /^(.*?)(\d{2,})\.(exr|dpx|mxr|sxr)$/i;
+const RED_PART_RE = /^(.*_)(\d{3})\.(r3d)$/i;
+
+function getGroupKey(fullPath) {
+    const name = path.basename(fullPath);
+    const m = FRAME_FILE_RE.exec(name) || RED_PART_RE.exec(name);
+    if (!m) return "";
+    return normalizeForCompare(path.join(path.dirname(fullPath), `${m[1]}#${m[2].length}.${m[3]}`));
+}
+
 // Video/audio only — exported still frames (PNG/JPG/etc.) stay imported as requested
 const XMP_CHECK_EXTENSIONS = new Set([
     '.mp4', '.mov', '.mxf', '.avi', '.mkv', '.mts', '.ts',
-    '.wav', '.mp3', '.aac', '.m4a', '.aif', '.aiff'
+    '.wav', '.mp3', '.aac', '.m4a', '.aif', '.aiff',
+    '.3gp', '.3g2', '.asf', '.crm', '.dv', '.m1v', '.m2t', '.m2ts', '.m2v', '.m4v',
+    '.mpeg', '.mpe', '.mpg', '.r3d', '.vob', '.wmv', '.asnd', '.bwf'
 ]);
 
 const TEMP_UUID_AUDIO_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -103,6 +141,19 @@ let attemptedPaths = new Set();
 let failedExternalPaths = new Set();
 let relinkAttempts = new Map();
 let pendingSizes = new Map();
+let attemptedStamps = new Map();  // What the file looked like when we last tried it
+let settleSince = new Map();
+let refreshPending = new Map();
+let spareClips = new Map(); // extra clips after a file was dragged back in: id -> path
+let workedThisSession = new Set(); // clips seen online, or with their file missing, since the project opened
+let offlineSince = new Map(); // offline clips whose file is there: path -> first seen
+let copiedBack = new Set(); // files we copied back ourselves, so they are known to be complete
+let returnedSeen = new Map(); // offline clips whose file is back: path -> last seen stamp
+let foreignSince = new Map();     // Editor's things seen inside the mirrored bin
+let moveOutFailed = new Set();
+let mirrorBinsSeen = new Set();   // Bins that had a folder on disk in this session
+let masterRenameFailed = false;
+let fileStamps = loadFileStamps();
 let knownFileSizes = loadKnownSizes();
 let latestRemoteFeed = null;
 let currentNoticeId = "";
@@ -889,6 +940,42 @@ function loadKnownSizes() {
     }
 }
 
+// Size + modification time of every imported file, to notice when it is overwritten
+function loadFileStamps() {
+    try {
+        return JSON.parse(localStorage.getItem(FILE_STAMPS_KEY) || "{}");
+    } catch (e) {
+        return {};
+    }
+}
+
+let saveStampsTimer = null;
+function recordFileStamp(normPath, stamp) {
+    if (fileStamps[normPath] === stamp) return;
+    fileStamps[normPath] = stamp;
+    if (saveStampsTimer) return;
+    saveStampsTimer = setTimeout(() => {
+        saveStampsTimer = null;
+        try {
+            const keys = Object.keys(fileStamps);
+            if (keys.length > 6000) {
+                for (const k of keys.slice(0, keys.length - 5000)) delete fileStamps[k];
+            }
+            localStorage.setItem(FILE_STAMPS_KEY, JSON.stringify(fileStamps));
+        } catch (e) {}
+    }, 3000);
+}
+
+// True until the file has looked the same for SETTLE_MS
+function isStillSettling(norm, stamp) {
+    const seen = settleSince.get(norm);
+    if (!seen || seen.stamp !== stamp) {
+        settleSince.set(norm, { stamp, since: Date.now() });
+        return true;
+    }
+    return Date.now() - seen.since < SETTLE_MS;
+}
+
 let saveSizesTimer = null;
 function recordFileSize(normPath, size) {
     if (!normPath || typeof size !== 'number' || size <= 0) return;
@@ -1446,6 +1533,18 @@ async function isFileUnlockedAsync(fullPath) {
 
 async function isTempExportArtifactAsync(fullPath) {
     const ext = path.extname(fullPath).toLowerCase();
+    if (ext === '.m4v' || ext === '.m2v' || ext === '.m1v') {
+        // While exporting, Premiere writes the picture here and joins it with the sound at the end
+        const parsed = path.parse(fullPath);
+        const st = await fsp.stat(fullPath).catch(() => null);
+        if (!st) return true;
+        if (Date.now() - st.mtimeMs > 10 * 60 * 1000) return false;
+        if (TEMP_UUID_AUDIO_RE.test(parsed.name)) return true;
+        for (const sExt of ['.aac', '.m4a', '.mpa', '.tmp', '.mp4', '.mov', '.mpg']) {
+            if (await pathExistsAsync(path.join(parsed.dir, parsed.name + sExt))) return true;
+        }
+        return false;
+    }
     if (ext !== '.aac' && ext !== '.m4a') return false;
 
     const dir = path.dirname(fullPath);
@@ -1618,22 +1717,50 @@ async function copyFileSafelyAsync(srcPath, destPath, srcStat) {
     }
 }
 
+// files: what can be imported ({ fullPath, relDir, size, sig, stamp, frames })
+// dirs:  every folder that has a mirrored bin, as "A/B"
+// complete: false if anything could not be read (a network drive that dropped, for example)
 async function scanDiskFilesAsync(rootDir) {
     const results = [];
+    const dirs = new Set();
+    const groupReps = new Map();
     const stack = [rootDir];
     let hitLimit = false;
+    let complete = true;
     let opsSinceYield = 0;
 
-    while (stack.length > 0) {
-        if (isPaused) break;
+    async function add(fullPath, dir, frames) {
+        try {
+            const stat = await fsp.stat(fullPath);
+            if (stat.size === 0) return;
+            const sig = `${stat.size}x${frames}`;
+            results.push({
+                fullPath, relDir: path.relative(rootDir, dir), size: stat.size,
+                sig, stamp: `${sig}@${Math.round(stat.mtimeMs)}`, frames
+            });
+        } catch (e) {
+            complete = false;
+        }
+        if (results.length >= MAX_SCAN_FILES) hitLimit = true;
+    }
+
+    while (stack.length > 0 && !hitLimit) {
+        if (isPaused) {
+            complete = false;
+            break;
+        }
         const dir = stack.pop();
         let entries;
         try {
             entries = await fsp.readdir(dir, { withFileTypes: true });
         } catch (e) {
+            complete = false;
             continue;
         }
+        const relDirKey = path.relative(rootDir, dir).split(/[\\/]+/).filter(Boolean).join('/').normalize('NFC');
+        if (relDirKey) dirs.add(relDirKey);
 
+        const groups = new Map();
         for (const entry of entries) {
             if (entry.name.startsWith('.')) continue;
 
@@ -1645,29 +1772,32 @@ async function scanDiskFilesAsync(rootDir) {
 
             const fullPath = path.join(dir, entry.name);
             if (entry.isDirectory()) {
-                if (IGNORED_FOLDERS_LOWER.has(entry.name.toLowerCase())) continue;
-                stack.push(fullPath);
-            } else {
-                const ext = path.extname(entry.name).toLowerCase();
-                if (!ALLOWED_EXTENSIONS.has(ext)) continue;
-
-                try {
-                    const stat = await fsp.stat(fullPath);
-                    if (stat.size === 0) continue;
-                    const relDir = path.relative(rootDir, dir);
-                    results.push({ fullPath, relDir, size: stat.size });
-
-                    if (results.length >= MAX_SCAN_FILES) {
-                        hitLimit = true;
-                        stack.length = 0;
-                        break;
-                    }
-                } catch (e) {}
+                if (!isIgnoredFolder(entry.name)) stack.push(fullPath);
+                continue;
             }
+            if (!ALLOWED_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) continue;
+
+            const groupKey = getGroupKey(fullPath);
+            if (groupKey) {
+                const g = groups.get(groupKey);
+                if (!g) groups.set(groupKey, { first: fullPath, count: 1 });
+                else {
+                    g.count++;
+                    if (fullPath < g.first) g.first = fullPath;
+                }
+                continue;
+            }
+            await add(fullPath, dir, 1);
+            if (hitLimit) break;
+        }
+        for (const [key, g] of groups) {
+            if (hitLimit) break;
+            await add(g.first, dir, g.count);
+            groupReps.set(key, normalizeForCompare(g.first));
         }
     }
 
-    return { files: results, hitLimit };
+    return { files: results, dirs, groupReps, hitLimit, complete };
 }
 
 function buildExpectedBinPath(masterBinName, relDir) {
@@ -1695,6 +1825,18 @@ function resetSyncSession() {
     failedExternalPaths.clear();
     relinkAttempts.clear();
     pendingSizes.clear();
+    attemptedStamps.clear();
+    settleSince.clear();
+    refreshPending.clear();
+    returnedSeen.clear();
+    copiedBack.clear();
+    workedThisSession.clear();
+    offlineSince.clear();
+    spareClips.clear();
+    foreignSince.clear();
+    moveOutFailed.clear();
+    mirrorBinsSeen.clear();
+    masterRenameFailed = false;
     warnedScanLimitForRoot = "";
     hasLoggedFirstSyncForRoot = false;
 }
@@ -1707,7 +1849,7 @@ function forgetCurrentRoot() {
 
 function parseSnapshot(raw) {
     if (typeof raw !== 'string' || !raw.startsWith('OK@@@')) return null;
-    const [, itemsRaw = "", namesRaw = "", seqsRaw = ""] = raw.split('@@@');
+    const [, itemsRaw = "", namesRaw = "", seqsRaw = "", treeRaw = ""] = raw.split('@@@');
     const list = (s) => s.split('|||').filter(Boolean);
     return {
         items: list(itemsRaw).map((entry) => {
@@ -1715,8 +1857,16 @@ function parseSnapshot(raw) {
             return {
                 mediaPath: decodeURIComponent(parts[0]),
                 canRelink: parts[1] === '1',
-                binPath: decodeURIComponent(parts[2] || "")
+                binPath: decodeURIComponent(parts[2] || ""),
+                special: parts[3] === '1',
+                offline: parts[4] === '1',
+                id: decodeURIComponent(parts[5] || "")
             };
+        }),
+        tree: list(treeRaw).map((entry) => {
+            const [kind, ...rest] = entry.split(':::');
+            const [id, parentId, binPath, name, mediaPath, special, offline] = rest.map(decodeURIComponent);
+            return { kind, id, parentId, binPath, name, mediaPath, special: special === '1', offline: offline === '1' };
         }),
         names: list(namesRaw).map(decodeURIComponent),
         sequences: list(seqsRaw).map(decodeURIComponent)
@@ -1724,10 +1874,10 @@ function parseSnapshot(raw) {
 }
 
 // Relinks clips and confirms it from Premiere's own answer. Returns true only if it worked.
-async function relinkVerified(projPath, { oldPath, newPath, masterBin, relDir, preferredBin = "", moveAll }) {
+async function relinkVerified(projPath, { oldPath, newPath, masterBin, relDir, preferredBin = "", moveAll, stay = false }) {
     const res = await callHost(
         projPath, 'daFelix_relinkAndMove',
-        oldPath, newPath, masterBin, relDir, preferredBin, moveAll ? 1 : 0, SYNC_BIN_COLOR_INDEX
+        oldPath, newPath, masterBin, relDir, preferredBin, stay ? 2 : (moveAll ? 1 : 0), SYNC_BIN_COLOR_INDEX
     );
     if (res === "MOVED") return true;
     if (res !== "PENDING") return false;
@@ -1740,18 +1890,174 @@ async function relinkVerified(projPath, { oldPath, newPath, masterBin, relDir, p
     const normOld = normalizeForCompare(oldPath);
     const arrived = snap.items.find((it) => normalizeForCompare(it.mediaPath) === normNew);
     if (!arrived || snap.items.some((it) => normalizeForCompare(it.mediaPath) === normOld)) return false;
+    if (stay) return true;
     const payload = `${encodeURIComponent(arrived.mediaPath)}:::${encodeURIComponent(relDir)}`;
     await evalMoveBatch(projPath, payload, masterBin);
     return true;
 }
 
+// Brings the offline clips of one file back online. Returns true only if Premiere confirms it.
+async function bringOnlineVerified(projPath, mediaPath) {
+    const stillOffline = async (step) => {
+        const res = await callHost(projPath, 'daFelix_bringOnline', mediaPath, step);
+        return /^\d+$/.test(res) ? parseInt(res, 10) : -1;
+    };
+    for (let step = 1; step <= 3; step++) {
+        if (await stillOffline(step) === -1) return false;
+        // A reload shows its result quickly, if it helps at all
+        for (let i = 0; i < (step === 1 ? 2 : 4); i++) {
+            await sleep(400);
+            if (await stillOffline(0) === 0) {
+                writeDebugLog('INFO', `Back online with step ${step}: ${mediaPath}`);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// The disk folder of the mirrored bin that the editor dropped an outside file into, or null.
+// A folder dropped from outside arrives as new bins; they get the same new folders on disk.
+async function findDropFolder(projectItems, srcPath, masterBin, watchRoot) {
+    const norm = normalizeForCompare(srcPath);
+    const srcDirs = path.dirname(srcPath).split(/[\\/]+/);
+    const same = (a, b) => a.normalize('NFC').toLowerCase() === b.normalize('NFC').toLowerCase();
+    for (const it of projectItems) {
+        if (it.special || normalizeForCompare(it.mediaPath) !== norm || !it.binPath.startsWith(masterBin + "/")) continue;
+        const parts = it.binPath.slice(masterBin.length + 1).split("/");
+        if (parts.some((p) => !p || p.startsWith(".") || /[\\:*?"<>|]/.test(p) || isIgnoredFolder(p))) continue;
+        // On the EXTERNAL bin itself the usual sorting by source folder applies
+        if (parts.length === 1 && same(parts[0], EXTERNAL_FOLDER_NAME)) continue;
+        let known = parts.length;
+        while (known > 0 && !(await pathExistsAsync(path.join(watchRoot, ...parts.slice(0, known))))) known--;
+        const added = parts.slice(known);
+        const tail = srcDirs.slice(srcDirs.length - added.length);
+        if (known > 0 && added.every((p, i) => tail[i] !== undefined && same(p, tail[i]))) return path.join(watchRoot, ...parts);
+    }
+    return null;
+}
+
+// The clip of a deleted file, when the editor brings the same file (name and size) from elsewhere
+async function findDeletedTwin(projectItems, srcPath, size, watchRoot, watchRootReal) {
+    const name = path.basename(srcPath).toLowerCase();
+    for (const it of projectItems) {
+        if (it.special || path.basename(it.mediaPath).toLowerCase() !== name) continue;
+        if (knownFileSizes[normalizeForCompare(it.mediaPath)] !== size) continue;
+        if (await pathExistsAsync(it.mediaPath)) continue;
+        if (await isPathInsideDirAsync(it.mediaPath, watchRoot, watchRootReal)) return it;
+    }
+    return null;
+}
+
 // The payload is already encoded, so it is passed as is
-async function evalMoveBatch(projPath, payload, masterBin) {
+async function evalMoveBatch(projPath, payload, masterBin, keepPaths = []) {
     const res = await evalJSX(
-        `daFelix_moveItemsBatch("${encodeURIComponent(projPath)}", "${payload}", "${encodeURIComponent(masterBin)}", ${SYNC_BIN_COLOR_INDEX})`
+        `daFelix_moveItemsBatch("${encodeURIComponent(projPath)}", "${payload}", "${encodeURIComponent(masterBin)}", ${SYNC_BIN_COLOR_INDEX}, "${keepPaths.map(encodeURIComponent).join("|||")}")`
     );
     if (res === "WRONG_PROJECT") throw new ProjectChangedError("Active project changed");
     return parseInt(res, 10) || 0;
+}
+
+// Compares the mirrored bin with the disk and lists what does not belong there.
+//   out:  the editor's own bins, sequences, subclips, extra copies, titles...
+//   dead: empty mirrored bins whose folder no longer exists
+//   ownBinPaths: the editor's bins, which must survive when disk clips leave them
+function findForeignInMirror(tree, { masterBin, watchRoot, dirs, diskByNorm, toDiskNorm, isMissing }) {
+    const out = [];
+    const dead = [];
+    const ownBinPaths = [];
+    const nfc = (s) => s.normalize('NFC');
+    const diskStyleNames = new Set();
+    for (const f of diskByNorm.values()) {
+        if (path.extname(f.fullPath).toLowerCase() !== '.prtextstyle') continue;
+        const p = path.parse(f.fullPath);
+        diskStyleNames.add(nfc(p.name.trim()).toLowerCase()).add(nfc(p.base.trim()).toLowerCase());
+    }
+
+    // Bins that still hold offline clips of a deleted or moved folder stay
+    const heldByOffline = new Set();
+    const hasContent = new Set();
+    const parentOf = new Map(tree.filter((t) => t.kind === 'B').map((t) => [t.id, t.parentId]));
+    for (const t of tree) {
+        if (t.kind === 'B') continue;
+        for (let id = t.parentId; parentOf.has(id); id = parentOf.get(id)) hasContent.add(id);
+        if (t.kind !== 'I' || !t.mediaPath || !isMissing(t.mediaPath)) continue;
+        const relDir = path.relative(watchRoot, path.dirname(t.mediaPath));
+        if (relDir.startsWith('..') || path.isAbsolute(relDir)) continue;
+        if (nfc(buildExpectedBinPath(masterBin, relDir)) !== nfc(t.binPath)) continue;
+        for (let id = t.parentId; parentOf.has(id); id = parentOf.get(id)) heldByOffline.add(id);
+    }
+
+    const leaving = new Set();
+    const claimed = new Set();
+    for (const t of tree) {
+        if (t.kind !== 'B') continue;
+        const binPath = `${t.binPath}/${t.name}`;
+        if (leaving.has(t.parentId)) {
+            leaving.add(t.id);
+            ownBinPaths.push(binPath);
+            continue;
+        }
+        const rel = nfc(binPath.slice(masterBin.length + 1));
+        if (dirs.has(rel) && !claimed.has(rel)) {
+            claimed.add(rel);
+            mirrorBinsSeen.add(rel);
+        } else if (heldByOffline.has(t.id)) {
+            continue;
+        } else if (!hasContent.has(t.id) && mirrorBinsSeen.has(rel) && !claimed.has(rel)) {
+            dead.push(t.id);
+        } else {
+            leaving.add(t.id);
+            ownBinPaths.push(binPath);
+            out.push(t.id);
+        }
+    }
+
+    const inPlace = new Map();
+    const elsewhere = [];
+    for (const t of tree) {
+        if (t.kind === 'B' || t.kind === 'U' || leaving.has(t.parentId)) continue;
+        if (t.kind === 'S') {
+            out.push(t.id);
+            continue;
+        }
+        if (!t.mediaPath) {
+            // Titles, color mattes, adjustment layers. Caption styles are recognized by name.
+            const name = nfc(t.name.trim()).toLowerCase();
+            if (name && !diskStyleNames.has(name)) out.push(t.id);
+            continue;
+        }
+        if (isMissing(t.mediaPath)) continue;
+        const norm = toDiskNorm(t.mediaPath);
+        const f = diskByNorm.get(norm);
+        if (!f) {
+            // Inside the project folder, but not something we mirror (an After Effects comp, a preview)
+            const rel = path.relative(watchRoot, t.mediaPath);
+            const inside = !rel.startsWith('..') && !path.isAbsolute(rel);
+            const mirrored = ALLOWED_EXTENSIONS.has(path.extname(rel).toLowerCase()) &&
+                !rel.split(/[\\/]+/).some(isIgnoredFolder);
+            if (inside && !mirrored) out.push(t.id);
+            continue;
+        }
+        if (t.special) {
+            out.push(t.id);
+        } else if (t.binPath === buildExpectedBinPath(masterBin, f.relDir)) {
+            if (!inPlace.has(norm)) inPlace.set(norm, []);
+            inPlace.get(norm).push(t);
+        } else {
+            elsewhere.push({ t, norm });
+        }
+    }
+    for (const list of inPlace.values()) {
+        if (list.length < 2) continue;
+        list.sort((a, b) => spareClips.has(a.id) - spareClips.has(b.id)); // extra clips last
+        const original = list.find((t) => !t.offline && t.name === path.basename(t.mediaPath)) ||
+            list.find((t) => !t.offline) || list[0];
+        for (const t of list) if (t !== original) out.push(t.id);
+    }
+    // With no clip in place yet, the one elsewhere is about to be moved there instead
+    for (const { t, norm } of elsewhere) if (inPlace.has(norm)) out.push(t.id);
+    return { out, dead, ownBinPaths };
 }
 
 // Premiere does not expose caption styles like other clips, so we remember what we imported.
@@ -1777,6 +2083,25 @@ function rememberStyleImports(projPath, files) {
     delete map[key]; // re-add at the end, so the oldest projects are dropped first
     map[key] = entry;
     saveStyleImports(map);
+}
+
+// Groups of up to IMPORT_BATCH_SIZE common files; anything unusual goes alone
+function splitForImport(files) {
+    const chunks = [];
+    let common = [];
+    for (const f of files) {
+        if (f.frames > 1 || !COMMON_EXTENSIONS.has(path.extname(f.fullPath).toLowerCase())) {
+            chunks.push([f]);
+            continue;
+        }
+        common.push(f);
+        if (common.length === IMPORT_BATCH_SIZE) {
+            chunks.push(common);
+            common = [];
+        }
+    }
+    if (common.length > 0) chunks.push(common);
+    return chunks;
 }
 
 function forgetStyleImports(projPath) {
@@ -1894,12 +2219,25 @@ async function syncOnce() {
     // The mode buttons can reset currentRoot while we work, so this pass keeps its own copy
     const watchRoot = currentRoot;
     const watchRootReal = currentRootRealPath;
-    const masterBinName = path.parse(projPath).name;
+    const projectName = path.parse(projPath).name;
+    const masterBinName = MIRROR_PREFIX + projectName;
     let hasMorePendingWork = false;
+    let checkAgainSoon = false;
+    let statsRefreshed = 0;
+    let statsMovedOut = 0;
+
+    if (!isPaused && !masterRenameFailed) {
+        const res = await callHost(projPath, 'daFelix_prepareMaster', masterBinName, projectName, MIRROR_PREFIX);
+        if (res === "RENAMED") log(`Main bin is now "${masterBinName}"`);
+        if (res === "FAIL") {
+            masterRenameFailed = true;
+            writeDebugLog('WARN', 'Premiere did not rename the main bin; a new one will be used');
+        }
+    }
 
     // 1. Everything we need to know about the project, in one pass
     const tJsx0 = Date.now();
-    const snapshot = parseSnapshot(await callHost(projPath, 'daFelix_getSnapshot'));
+    const snapshot = parseSnapshot(await callHost(projPath, 'daFelix_getSnapshot', masterBinName));
     jsxItemsMs = Date.now() - tJsx0;
 
     if (jsxItemsMs > 400) {
@@ -1916,6 +2254,11 @@ async function syncOnce() {
     }
 
     const projectItems = snapshot.items;
+    // While a clip is offline we keep the size its file had, to recognize the same file when it returns
+    const offlineNorms = new Set(projectItems.filter((it) => it.offline).map((it) => normalizeForCompare(it.mediaPath)));
+    const recordSizeUnlessOffline = (norm, size) => {
+        if (!offlineNorms.has(norm) || knownFileSizes[norm] === undefined) recordFileSize(norm, size);
+    };
     const existingItemNames = new Set(snapshot.names.map((n) => n.trim().normalize('NFC').toLowerCase()));
     const seqNamesNorm = snapshot.sequences.map(normalizeMetaStr).filter(Boolean);
 
@@ -1948,8 +2291,24 @@ async function syncOnce() {
                     if (!srcStat.isFile() || srcStat.size === 0) continue;
                     if (!(await isFileUnlockedAsync(item.mediaPath))) continue;
 
+                    // One clip made of many files: copying only the first would break it
+                    const groupKey = getGroupKey(item.mediaPath);
+                    if (groupKey) {
+                        const dir = path.dirname(item.mediaPath);
+                        const parts = (await fsp.readdir(dir)).filter((n) => getGroupKey(path.join(dir, n)) === groupKey);
+                        if (parts.length > 1) {
+                            failedExternalPaths.add(normOld);
+                            log(`Not collected: ${path.basename(item.mediaPath)} is made of ${parts.length} files. Copy its folder into the project.`, 'WARN');
+                            continue;
+                        }
+                    }
+
+                    // A deleted file that was dragged back in returns to the folder it was deleted from
+                    const twin = await findDeletedTwin(projectItems, item.mediaPath, srcStat.size, watchRoot, watchRootReal);
                     const groupName = getExternalGroupName(item.mediaPath);
-                    const targetDiskDir = path.join(externalBaseDir, groupName);
+                    // A bin the editor chose comes first, then the folder of the deleted file, then EXTERNAL
+                    const dropDir = await findDropFolder(projectItems, item.mediaPath, masterBinName, watchRoot);
+                    const targetDiskDir = dropDir || (twin ? path.dirname(twin.mediaPath) : path.join(externalBaseDir, groupName));
                     await fsp.mkdir(targetDiskDir, { recursive: true });
 
                     const { destPath, alreadyCopied } = await getUniqueDestPathAsync(
@@ -1962,7 +2321,7 @@ async function syncOnce() {
                         await copyFileSafelyAsync(item.mediaPath, destPath, srcStat);
                     }
 
-                    const relBinPath = path.join(EXTERNAL_FOLDER_NAME, groupName);
+                    const relBinPath = path.relative(watchRoot, targetDiskDir);
                     const attemptNo = (relinkAttempts.get(normOld) || 0) + 1;
                     relinkAttempts.set(normOld, attemptNo);
                     const relinked = attemptNo <= MAX_RELINK_ATTEMPTS && await relinkVerified(projPath, {
@@ -1970,7 +2329,9 @@ async function syncOnce() {
                         newPath: destPath,
                         masterBin: masterBinName,
                         relDir: relBinPath,
-                        moveAll: true
+                        preferredBin: dropDir ? buildExpectedBinPath(masterBinName, relBinPath) : "",
+                        moveAll: false,
+                        stay: Boolean(twin)
                     });
 
                     const itemElapsed = Date.now() - tItem0;
@@ -1980,15 +2341,32 @@ async function syncOnce() {
 
                     if (relinked) {
                         const newBin = buildExpectedBinPath(masterBinName, relBinPath);
+                        if (twin) {
+                            copiedBack.add(normalizeForCompare(destPath));
+                            const dragged = projectItems.filter((it) => normalizeForCompare(it.mediaPath) === normOld);
+                            if (dragged.length === 1 && dragged[0].id && !dragged[0].id.startsWith("p:")) spareClips.set(dragged[0].id, destPath);
+                            // Dropped into another bin than before: the original clip follows its file there
+                            const twinPath = twin.mediaPath;
+                            if (normalizeForCompare(twinPath) !== normalizeForCompare(destPath) && await relinkVerified(projPath, {
+                                oldPath: twinPath, newPath: destPath, masterBin: masterBinName, relDir: relBinPath, moveAll: false
+                            })) {
+                                for (const it of projectItems) if (it.mediaPath === twinPath) it.mediaPath = destPath;
+                            }
+                        }
+                        let inBin = false;
                         for (const other of projectItems) {
                             if (other.mediaPath && normalizeForCompare(other.mediaPath) === normOld) {
                                 other.mediaPath = destPath;
-                                other.binPath = newBin;
+                                if (!twin && !inBin && !other.special) {
+                                    other.binPath = newBin;
+                                    inBin = true;
+                                }
                             }
                         }
-                        recordFileSize(normalizeForCompare(destPath), srcStat.size);
+                        recordSizeUnlessOffline(normalizeForCompare(destPath), srcStat.size);
                         statsExternal++;
-                        log(`External/${groupName} -> ${path.basename(destPath)}`);
+                        log(dropDir ? `Copied into ${relBinPath}: ${path.basename(destPath)}` :
+                            twin ? `Returned to its folder: ${path.basename(destPath)}` : `External/${groupName} -> ${path.basename(destPath)}`);
                         await sleep(80);
                     } else {
                         // The clip still uses the original. Do not import our copy as a second clip.
@@ -2009,7 +2387,7 @@ async function syncOnce() {
 
     // 3. Async disk scan
     const tScan0 = Date.now();
-    const { files: diskFiles, hitLimit } = await scanDiskFilesAsync(watchRoot);
+    const { files: diskFiles, dirs: diskDirs, groupReps, hitLimit, complete: scanComplete } = await scanDiskFilesAsync(watchRoot);
     diskScanMs = Date.now() - tScan0;
     diskFileCount = diskFiles.length;
 
@@ -2026,18 +2404,24 @@ async function syncOnce() {
         return SLOW_SCAN_INTERVAL_MS;
     }
 
-    if (diskFiles.length > 0 && !isPaused) {
+    if (!isPaused) {
         const tMiss0 = Date.now();
+        const toDiskNorm = (p) => groupReps.get(getGroupKey(p)) || normalizeForCompare(p);
+        const missingNorms = new Set();
         const existingByPath = new Map();
         const missingByName = new Map();
 
         for (const item of projectItems) {
             if (!item.mediaPath) continue;
             const norm = normalizeForCompare(item.mediaPath);
-            if (!existingByPath.has(norm)) existingByPath.set(norm, []);
-            existingByPath.get(norm).push(item);
+            if (!item.special) {
+                const diskNorm = toDiskNorm(item.mediaPath);
+                if (!existingByPath.has(diskNorm)) existingByPath.set(diskNorm, []);
+                existingByPath.get(diskNorm).push(item);
+            }
 
             if (!(await pathExistsAsync(item.mediaPath))) {
+                missingNorms.add(norm);
                 const baseName = path.basename(item.mediaPath).toLowerCase();
                 if (!missingByName.has(baseName)) {
                     missingByName.set(baseName, []);
@@ -2052,6 +2436,58 @@ async function syncOnce() {
         }
         missMs = Date.now() - tMiss0;
 
+        const foreign = findForeignInMirror(snapshot.tree, {
+            masterBin: masterBinName,
+            watchRoot,
+            dirs: diskDirs,
+            diskByNorm: new Map(diskFiles.map((f) => [normalizeForCompare(f.fullPath), f])),
+            toDiskNorm,
+            isMissing: (p) => missingNorms.has(normalizeForCompare(p))
+        });
+
+        // Clips whose file was deleted and is back: relink them, if it is the same file
+        const diskFileByNorm = new Map(diskFiles.map((f) => [normalizeForCompare(f.fullPath), f]));
+        const offlineOnDisk = new Map();
+        for (const item of projectItems) {
+            const diskNorm = toDiskNorm(item.mediaPath);
+            if (!item.offline || missingNorms.has(normalizeForCompare(item.mediaPath))) workedThisSession.add(diskNorm);
+            if (!item.offline) continue;
+            if (diskFileByNorm.has(diskNorm) && !missingNorms.has(normalizeForCompare(item.mediaPath))) offlineOnDisk.set(diskNorm, item);
+        }
+        for (const norm of returnedSeen.keys()) if (!offlineOnDisk.has(norm)) returnedSeen.delete(norm);
+        for (const norm of offlineSince.keys()) if (!offlineOnDisk.has(norm)) offlineSince.delete(norm);
+        for (const [norm, item] of offlineOnDisk) {
+            if (isPaused) break;
+            if (!offlineSince.has(norm)) offlineSince.set(norm, Date.now());
+            // Offline ever since the project opened: probably still loading, so leave it alone for a while
+            const complete = copiedBack.has(norm);
+            if (!complete && !workedThisSession.has(norm) && Date.now() - offlineSince.get(norm) < LOADING_GRACE_MS) continue;
+            const f = diskFileByNorm.get(norm);
+            const seen = returnedSeen.get(norm);
+            if (seen !== f.stamp && !complete) {
+                // New or still being copied: look again on the next pass. "done" = handled as it is now.
+                if (seen !== "done:" + f.stamp) {
+                    returnedSeen.set(norm, f.stamp);
+                    checkAgainSoon = true;
+                }
+                continue;
+            }
+            if (!(await isFileUnlockedAsync(f.fullPath))) continue;
+            returnedSeen.set(norm, "done:" + f.stamp);
+            copiedBack.delete(norm);
+            const oldSize = knownFileSizes[norm];
+            if (oldSize !== undefined && oldSize !== f.size) {
+                log(`${path.basename(f.fullPath)} is back with a different size, so its offline clip was not relinked. Use Link Media if it is the right file.`, 'WARN');
+            } else if (await bringOnlineVerified(projPath, item.mediaPath)) {
+                statsRelinked++;
+                log(`Back online: ${path.basename(f.fullPath)}`);
+                if (spareClips.size > 0) checkAgainSoon = true; // remove the extra clip
+            } else {
+                log(`Premiere kept ${path.basename(f.fullPath)} offline. Use Link Media.`, 'WARN');
+            }
+        }
+
+        const refreshQueue = [];
         const existingMovesQueue = [];
         const importedStyles = loadStyleImports()[normalizeForCompare(projPath)] || {};
         const newImportsByDir = new Map();
@@ -2061,7 +2497,7 @@ async function syncOnce() {
             if (isPaused) break;
             const norm = normalizeForCompare(f.fullPath);
             const extLower = path.extname(f.fullPath).toLowerCase();
-            recordFileSize(norm, f.size);
+            recordSizeUnlessOffline(norm, f.size);
 
             // Match .prtextstyle by item name (since Premiere reports empty getMediaPath() for them)
             if (extLower === '.prtextstyle') {
@@ -2078,6 +2514,23 @@ async function syncOnce() {
             const existingItems = existingByPath.get(norm);
 
             if (existingItems) {
+                // It is in the project, so if the editor deletes it, it may be imported again
+                attemptedPaths.delete(norm);
+
+                // Overwritten on disk since we last saw it?
+                const known = fileStamps[norm];
+                if (offlineOnDisk.has(norm)) {
+                    // Handled above
+                } else if (known === undefined || extLower === '.prtextstyle') {
+                    recordFileStamp(norm, f.stamp);
+                } else if (known === f.stamp) {
+                    refreshPending.delete(norm);
+                } else if (refreshPending.get(norm) !== f.stamp) {
+                    refreshPending.set(norm, f.stamp);
+                } else if (await isFileUnlockedAsync(f.fullPath)) {
+                    refreshQueue.push({ f, norm, mediaPath: existingItems[0].mediaPath });
+                }
+
                 // One clip in the mirrored bin is enough; copies elsewhere belong to the editor
                 if (existingItems.some((it) => it.binPath === expectedBinPath)) {
                     attemptedPaths.delete("move:" + norm);
@@ -2087,22 +2540,29 @@ async function syncOnce() {
                 continue;
             }
 
-            if (attemptedPaths.has(norm)) continue;
+            if (attemptedPaths.has(norm)) {
+                // Tried before (own export, refused by Premiere...). Look again only if it changed.
+                if (!attemptedStamps.has(norm) || attemptedStamps.get(norm) === f.stamp) continue;
+                attemptedPaths.delete(norm);
+            }
+            if ((CAPTURED_FOLDER_RE.test(f.fullPath) || ['.m4v', '.m2v', '.m1v'].includes(extLower)) &&
+                isStillSettling(norm, f.stamp)) continue;
             if (await isTempExportArtifactAsync(f.fullPath)) continue;
 
             if (!(await isFileUnlockedAsync(f.fullPath))) {
-                pendingSizes.set(norm, f.size);
+                pendingSizes.set(norm, f.sig);
                 continue;
             }
 
             const prevSize = pendingSizes.get(norm);
-            if (prevSize === undefined || prevSize !== f.size) {
-                pendingSizes.set(norm, f.size);
+            if (prevSize === undefined || prevSize !== f.sig) {
+                pendingSizes.set(norm, f.sig);
                 continue;
             }
 
             pendingSizes.delete(norm);
             attemptedPaths.add(norm);
+            attemptedStamps.set(norm, f.stamp);
 
             // Deep metadata check for video/audio exports (still frames stay imported)
             if (XMP_CHECK_EXTENSIONS.has(extLower)) {
@@ -2153,7 +2613,7 @@ async function syncOnce() {
                 newImportsByDir.set(dirKey, []);
             }
             newImportsByDir.get(dirKey).push(f);
-            notImportedYet.set(norm, f.size);
+            notImportedYet.set(norm, f.sig);
         }
 
         if (existingMovesQueue.length > 0 && !isPaused) {
@@ -2172,7 +2632,7 @@ async function syncOnce() {
                     .map(entry => `${encodeURIComponent(entry.mediaPath)}:::${encodeURIComponent(entry.relDir)}`)
                     .join("|||");
 
-                statsMovedExisting += await evalMoveBatch(projPath, payload, masterBinName);
+                statsMovedExisting += await evalMoveBatch(projPath, payload, masterBinName, foreign.ownBinPaths);
                 await sleep(120);
             }
 
@@ -2183,16 +2643,19 @@ async function syncOnce() {
 
         for (const [relDir, filesInDir] of newImportsByDir.entries()) {
             if (isPaused) break;
-            for (let i = 0; i < filesInDir.length; i += IMPORT_BATCH_SIZE) {
+            for (const chunk of splitForImport(filesInDir)) {
                 if (isPaused) break;
-                const chunk = filesInDir.slice(i, i + IMPORT_BATCH_SIZE);
+                const asFrames = chunk[0].frames > 1 && FRAME_FILE_RE.test(path.basename(chunk[0].fullPath)) ? 1 : 0;
                 const encodedPaths = chunk.map(f => encodeURIComponent(f.fullPath)).join("|||");
 
                 const res = await evalJSX(
-                    `daFelix_importFilesBatch("${encodeURIComponent(projPath)}", "${encodedPaths}", "${encodeURIComponent(masterBinName)}", "${encodeURIComponent(relDir)}", ${SYNC_BIN_COLOR_INDEX})`
+                    `daFelix_importFilesBatch("${encodeURIComponent(projPath)}", "${encodedPaths}", "${encodeURIComponent(masterBinName)}", "${encodeURIComponent(relDir)}", ${SYNC_BIN_COLOR_INDEX}, ${asFrames})`
                 );
                 if (res === "WRONG_PROJECT") throw new ProjectChangedError("Active project changed");
-                for (const f of chunk) notImportedYet.delete(normalizeForCompare(f.fullPath));
+                for (const f of chunk) {
+                    notImportedYet.delete(normalizeForCompare(f.fullPath));
+                    recordFileStamp(normalizeForCompare(f.fullPath), f.stamp);
+                }
                 if (!(parseInt(res, 10) > 0)) {
                     log(`Premiere refused to import ${chunk.length} file(s) into ${relDir || masterBinName}`, 'WARN');
                     continue;
@@ -2215,22 +2678,78 @@ async function syncOnce() {
             attemptedPaths.delete(norm);
             pendingSizes.set(norm, size);
         }
+
+        // Files overwritten under the same name: reload the clip, keep the edits
+        for (const { f, norm, mediaPath } of refreshQueue) {
+            if (isPaused) break;
+            const own = await evalExportMetadataAsync(f.fullPath, projPath, watchRoot, seqNamesNorm);
+            if (!own.skip) {
+                const count = parseInt(await callHost(projPath, 'daFelix_refreshMedia', mediaPath), 10) || 0;
+                if (count > 0) {
+                    statsRefreshed++;
+                    log(`Updated: ${path.basename(f.fullPath)}`);
+                } else {
+                    log(`Premiere could not reload ${path.basename(f.fullPath)}`, 'WARN');
+                }
+            }
+            refreshPending.delete(norm);
+            recordFileStamp(norm, f.stamp);
+        }
+
+        // Keep the mirrored bin identical to the disk. Only after a full, successful scan.
+        if (scanComplete && !hasMorePendingWork && !isPaused) {
+            const now = Date.now();
+            const current = new Set([...foreign.out, ...foreign.dead]);
+            for (const id of foreignSince.keys()) if (!current.has(id)) foreignSince.delete(id);
+            for (const id of current) if (!foreignSince.has(id)) foreignSince.set(id, now);
+            const isDue = (id) => !moveOutFailed.has(id) && now - foreignSince.get(id) >= MOVE_OUT_DELAY_MS;
+            const out = foreign.out.filter(isDue).slice(0, MAX_MOVES_PER_TICK);
+            const dead = foreign.dead.filter(isDue).slice(0, MAX_MOVES_PER_TICK);
+            if (out.length > 0 || dead.length > 0) {
+                const enc = (list) => list.map(encodeURIComponent).join("|||");
+                const res = await evalJSX(
+                    `daFelix_moveOut("${encodeURIComponent(projPath)}", "${encodeURIComponent(masterBinName)}", "${enc(out)}", "${enc(dead)}")`
+                );
+                if (res === "WRONG_PROJECT") throw new ProjectChangedError("Active project changed");
+                const answered = typeof res === 'string' && res.startsWith('OK@@@');
+                const left = answered ? res.slice(5).split('|||').filter(Boolean).map(decodeURIComponent) : [...out, ...dead];
+                for (const id of [...left, ...dead]) moveOutFailed.add(id);
+                statsMovedOut = out.filter((id) => !left.includes(id)).length;
+                if (statsMovedOut > 0) log(`Moved ${statsMovedOut} of your item(s) out of the Mirrored bin.`);
+                if (left.length > 0) writeDebugLog('WARN', `Could not move ${left.length} item(s) out of the mirrored bin: ${res}`);
+            }
+        }
+    }
+
+    // After a file was dragged back in and its original clip is online, the dragged clip is not needed
+    for (const [id, mediaPath] of spareClips) {
+        if (isPaused) break;
+        const norm = normalizeForCompare(mediaPath);
+        const now = projectItems.filter((it) => normalizeForCompare(it.mediaPath) === norm);
+        // Decide only on a snapshot in which both clips are already online
+        if (!now.some((it) => it.id === id && !it.offline) || !now.some((it) => it.id !== id && !it.special && !it.offline)) continue;
+        spareClips.delete(id);
+        const res = await callHost(projPath, 'daFelix_removeSpare', id, mediaPath);
+        if (res === "REMOVED") log(`Removed the extra clip of ${path.basename(mediaPath)}`);
+        else writeDebugLog('INFO', `Extra clip kept (${res}): ${mediaPath}`);
     }
 
     const totalMs = Date.now() - tStart;
-    const hadActivity = (statsMovedExisting + statsRelinked + statsImported + statsExternal + statsSkippedExport) > 0;
+    const hadActivity = (statsMovedExisting + statsRelinked + statsImported + statsExternal + statsSkippedExport + statsRefreshed + statsMovedOut) > 0;
     if (!hasLoggedFirstSyncForRoot || hadActivity || totalMs > SLOW_SYNC_LOG_MS) {
         hasLoggedFirstSyncForRoot = true;
         writeDebugLog(
             'PERF',
             `Sync ${totalMs}ms (wait=${waitMs}ms, jsx=${jsxItemsMs}ms, extMs=${extMs}ms, scan=${diskScanMs}ms, miss=${missMs}ms, xmp=${xmpMs}ms, ` +
             `diskFiles=${diskFileCount}, projItems=${projectItems.length}, orgMoved=${statsMovedExisting}, relinked=${statsRelinked}, ` +
-            `imported=${statsImported}, external=${statsExternal}, skippedExport=${statsSkippedExport}, styleMatch=${statsSkippedStyleDup})`
+            `imported=${statsImported}, external=${statsExternal}, skippedExport=${statsSkippedExport}, refreshed=${statsRefreshed}, movedOut=${statsMovedOut}, styleMatch=${statsSkippedStyleDup})`
         );
     }
 
     if (hasMorePendingWork && !isPaused) {
         nextDelay = BATCH_CONTINUE_DELAY_MS;
+    } else if (checkAgainSoon) {
+        nextDelay = QUICK_RECHECK_MS;
     }
 
     return nextDelay;
