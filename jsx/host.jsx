@@ -1,4 +1,4 @@
-// DAFELIX_FILE_VERSION: 1.5.3
+// DAFELIX_FILE_VERSION: 1.5.4
 // ExtendScript (ES3) side of DaFelix Sync.
 // Every function that reads or changes the project gets the path of the project
 // it was meant for, and returns "WRONG_PROJECT" if another one is active now.
@@ -567,4 +567,4 @@ $.global.daFelix_removeSpare = daFelix_removeSpare;
 $.global.daFelix_relinkAndMove = daFelix_relinkAndMove;
 $.global.daFelix_importFilesBatch = daFelix_importFilesBatch;
 // Last line: says that the whole file was loaded
-$.global.DAFELIX_HOST_VERSION = "1.5.3";
+$.global.DAFELIX_HOST_VERSION = "1.5.4";
