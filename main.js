@@ -10,7 +10,7 @@ const { execFile } = require('child_process');
 // ==========================================
 // Constants & GitHub Feed URL
 // ==========================================
-const PLUGIN_VERSION = "1.5.3";
+const PLUGIN_VERSION = "1.5.4";
 const REMOTE_FEED_URL = "https://raw.githubusercontent.com/doobif/DaFelixSync/refs/heads/main/feed.json";
 
 const BASE_SCAN_INTERVAL_MS = 4000;
@@ -1413,7 +1413,7 @@ function mentionsProjectUnder(normText, normDir) {
     return false;
 }
 
-async function evalExportMetadataAsync(filePath, projPath, watchRoot, seqNamesNorm) {
+async function evalExportMetadataAsync(filePath, projPath, watchRoot) {
     if (!projPath) return { skip: false, reason: 'no-project', detail: '' };
     const ext = path.extname(filePath).toLowerCase();
     if (!XMP_CHECK_EXTENSIONS.has(ext)) return { skip: false, reason: 'non-av', detail: '' };
@@ -1491,22 +1491,8 @@ async function evalExportMetadataAsync(filePath, projPath, watchRoot, seqNamesNo
         };
     }
 
-    // Fallback when Include Project Link is disabled in export preset, but CreatorTool is Adobe Premiere / AME
-    const isAdobeCreator = /adobe premiere|adobe media encoder/i.test(creatorTool);
-    if (isAdobeCreator) {
-        const normFileBase = normalizeMetaStr(path.parse(filePath).name);
-        const normProjNoExt = normalizeMetaStr(path.parse(projPath).name);
-
-        if (normProjNoExt.length >= 8 && normFileBase.includes(normProjNoExt)) {
-            return { skip: true, reason: 'adobe-creator+proj-name', detail: metaSummary };
-        }
-        if (Array.isArray(seqNamesNorm)) {
-            for (const seqNorm of seqNamesNorm) {
-                if (seqNorm.length >= 8 && normFileBase.includes(seqNorm)) {
-                    return { skip: true, reason: 'adobe-creator+seq-name', detail: `seq="${seqNorm}" | ${metaSummary}` };
-                }
-            }
-        }
+    // Made by Premiere/Media Encoder without a project link. A matching name proves nothing, so it is imported.
+    if (/adobe premiere|adobe media encoder/i.test(creatorTool)) {
         return { skip: false, reason: 'adobe-no-link', detail: metaSummary };
     }
 
@@ -1515,6 +1501,124 @@ async function evalExportMetadataAsync(filePath, projPath, watchRoot, seqNamesNo
         reason: hasXmp ? 'no-adobe-meta' : 'no-xmp',
         detail: metaSummary
     };
+}
+
+// ==========================================
+// Is a video file completely written?
+// ==========================================
+const LABEL_WAIT_MS = 2 * 60 * 1000;      // counted from the moment the file is complete, not from the start of the export
+const EXPORT_TEMP_QUIET_MS = 15 * 1000;
+const UNFINISHED_WARN_MS = 5 * 60 * 1000;
+let exportWaits = new Map();   // file we are waiting for: path -> { key, since, warned }
+let exportTempSeen = new Map(); // temporary export file: path -> { stamp, since }
+
+// 'incomplete': parts of the MP4/MOV are still missing.
+// 'unlabelled': complete, but the space Premiere reserves for its project label is still empty.
+async function readExportStateAsync(fullPath) {
+    let fh;
+    try {
+        fh = await fsp.open(fullPath, 'r');
+        const fileSize = (await fh.stat()).size;
+        if (fileSize < 8) return 'ready'; // too small to tell
+        const hdr = Buffer.alloc(16);
+        const known = new Set(['ftyp', 'moov', 'mdat', 'free', 'skip', 'wide', 'uuid', 'meta']);
+        let offset = 0, moov = false, media = false, fragments = false, cut = false, reserved = false, labelled = false, mainconcept = false;
+
+        for (let count = 0; offset + 8 <= fileSize && count < 256; count++) {
+            const { bytesRead } = await fh.read(hdr, 0, Math.min(16, fileSize - offset), offset);
+            if (bytesRead < 8) break;
+            const type = hdr.toString('latin1', 4, 8);
+            if (count === 0 && !known.has(type)) return 'ready'; // not an MP4/MOV
+            let size = hdr.readUInt32BE(0);
+            if (size === 1 && bytesRead >= 16) size = readUInt64BE(hdr, 8);
+            else if (size === 0) size = fileSize - offset;
+            if (size < 8) break;
+            if (offset + size > fileSize) {
+                cut = type === 'mdat' || type === 'moov';
+                break;
+            }
+            if (type === 'moov') {
+                moov = true;
+                const head = Buffer.alloc(Math.min(size, 256 * 1024));
+                await fh.read(head, 0, head.length, offset);
+                mainconcept = head.includes('Mainconcept');
+            } else if (type === 'mdat') media = true;
+            else if (type === 'moof') fragments = true;
+            else if (type === 'skip' && size >= 4096) reserved = true;
+            else if (type === 'uuid') labelled = true;
+            offset += size;
+        }
+
+        if (fragments) return 'ready';
+        // A .mov may point to media in other files
+        if (cut || !moov || (!media && path.extname(fullPath).toLowerCase() !== '.mov')) return 'incomplete';
+        return reserved && !labelled && mainconcept ? 'unlabelled' : 'ready';
+    } finally {
+        if (fh) await fh.close().catch(() => {});
+    }
+}
+
+// Premiere is still writing "<name><id>.m4v", "<name><id>.aac" or "<name>.mp4._00_" next to the file
+async function isExportTempActiveAsync(fullPath, dirCache) {
+    const dir = path.dirname(fullPath);
+    if (!dirCache.has(dir)) dirCache.set(dir, await fsp.readdir(dir));
+    const file = path.basename(fullPath).toLowerCase();
+    const base = path.parse(file).name;
+    let active = false;
+    for (const name of dirCache.get(dir)) {
+        const low = name.toLowerCase();
+        if (low === file || !low.startsWith(base)) continue;
+        const isPart = low.startsWith(file) && low.endsWith('._00_');
+        const stem = path.parse(low).name;
+        const isStream = stem.length === base.length + 36 && TEMP_UUID_AUDIO_RE.test(stem);
+        if (!isPart && !isStream) continue;
+        const full = path.join(dir, name);
+        const st = await fsp.stat(full).catch(() => null);
+        if (!st) continue;
+        const stamp = `${st.size}@${Math.round(st.mtimeMs)}`;
+        const seen = exportTempSeen.get(full);
+        if (!seen || seen.stamp !== stamp) exportTempSeen.set(full, { stamp, since: Date.now() });
+        if (Date.now() - exportTempSeen.get(full).since < EXPORT_TEMP_QUIET_MS) active = true;
+    }
+    return active;
+}
+
+// True while the file should be left alone and looked at again on the next pass
+async function shouldWaitForFileAsync(f, norm, dirCache) {
+    let state;
+    try {
+        state = await readExportStateAsync(f.fullPath);
+        if (state === 'ready' && await isExportTempActiveAsync(f.fullPath, dirCache)) state = 'being exported';
+    } catch (e) {
+        state = 'unreadable';
+    }
+    if (state === 'ready') {
+        exportWaits.delete(norm);
+        return false;
+    }
+
+    const name = path.basename(f.fullPath);
+    const now = Date.now();
+    const key = `${state}|${f.stamp}`;
+    let w = exportWaits.get(norm);
+    if (!w || w.key !== key) {
+        if (!w || !w.key.startsWith(state + '|')) writeDebugLog('XMP', `Waiting for "${name}": ${state}`);
+        w = { key, since: now, warned: false };
+        exportWaits.set(norm, w);
+    }
+
+    if (state === 'unlabelled') {
+        const old = now - parseInt(f.stamp.slice(f.stamp.lastIndexOf('@') + 1), 10) > 10 * 60 * 1000;
+        if (!old && now - w.since < LABEL_WAIT_MS) return true;
+        if (!w.warned) writeDebugLog('XMP', `"${name}" has no project label from Premiere. Treated as a normal file.`);
+        w.warned = true;
+        return false;
+    }
+    if (!w.warned && now - w.since >= UNFINISHED_WARN_MS) {
+        w.warned = true;
+        log(state === 'unreadable' ? `Cannot read ${name} yet, so it was not imported. Trying again.` : `${name} is not a complete video file, so it was not imported.`, 'WARN');
+    }
+    return true;
 }
 
 async function isFileUnlockedAsync(fullPath) {
@@ -1828,6 +1932,8 @@ function resetSyncSession() {
     attemptedStamps.clear();
     settleSince.clear();
     refreshPending.clear();
+    exportWaits.clear();
+    exportTempSeen.clear();
     returnedSeen.clear();
     copiedBack.clear();
     workedThisSession.clear();
@@ -2260,7 +2366,6 @@ async function syncOnce() {
         if (!offlineNorms.has(norm) || knownFileSizes[norm] === undefined) recordFileSize(norm, size);
     };
     const existingItemNames = new Set(snapshot.names.map((n) => n.trim().normalize('NFC').toLowerCase()));
-    const seqNamesNorm = snapshot.sequences.map(normalizeMetaStr).filter(Boolean);
 
     // 2. Auto-collect external media into EXTERNAL/<GroupName> (with timing diagnostics)
     const tExt0 = Date.now();
@@ -2492,6 +2597,7 @@ async function syncOnce() {
         const importedStyles = loadStyleImports()[normalizeForCompare(projPath)] || {};
         const newImportsByDir = new Map();
         const notImportedYet = new Map();
+        const exportDirCache = new Map();
 
         for (const f of diskFiles) {
             if (isPaused) break;
@@ -2560,6 +2666,9 @@ async function syncOnce() {
                 continue;
             }
 
+            // Not finished yet (an export being written, a copy in progress): look again on the next pass
+            if (XMP_CHECK_EXTENSIONS.has(extLower) && await shouldWaitForFileAsync(f, norm, exportDirCache)) continue;
+
             pendingSizes.delete(norm);
             attemptedPaths.add(norm);
             attemptedStamps.set(norm, f.stamp);
@@ -2567,8 +2676,16 @@ async function syncOnce() {
             // Deep metadata check for video/audio exports (still frames stay imported)
             if (XMP_CHECK_EXTENSIONS.has(extLower)) {
                 const tXmp0 = Date.now();
-                const xmpRes = await evalExportMetadataAsync(f.fullPath, projPath, watchRoot, seqNamesNorm);
+                const xmpRes = await evalExportMetadataAsync(f.fullPath, projPath, watchRoot);
                 xmpMs += Date.now() - tXmp0;
+
+                if (xmpRes.reason === 'read-err') {
+                    // Could be our own export: never import it unread
+                    attemptedPaths.delete(norm);
+                    attemptedStamps.delete(norm);
+                    pendingSizes.set(norm, f.sig);
+                    continue;
+                }
 
                 if (xmpRes.skip) {
                     statsSkippedExport++;
@@ -2682,7 +2799,10 @@ async function syncOnce() {
         // Files overwritten under the same name: reload the clip, keep the edits
         for (const { f, norm, mediaPath } of refreshQueue) {
             if (isPaused) break;
-            const own = await evalExportMetadataAsync(f.fullPath, projPath, watchRoot, seqNamesNorm);
+            const isAv = XMP_CHECK_EXTENSIONS.has(path.extname(f.fullPath).toLowerCase());
+            if (isAv && await shouldWaitForFileAsync(f, norm, exportDirCache)) continue;
+            const own = await evalExportMetadataAsync(f.fullPath, projPath, watchRoot);
+            if (own.reason === 'read-err') continue;
             if (!own.skip) {
                 const count = parseInt(await callHost(projPath, 'daFelix_refreshMedia', mediaPath), 10) || 0;
                 if (count > 0) {
